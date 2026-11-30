@@ -1,6 +1,5 @@
 """Apply and restore the supported Japanese client text assets on Windows."""
 
-import argparse
 import hashlib
 import json
 import os
@@ -220,44 +219,9 @@ class Installation:
         return {"action": "restored", "original_sha256": sha(original)}
 
 
-def show(result):
-    if "startup" in result:
-        s, u = result["startup"], result["sdk"]
-        print(f"启动与更新表：共 {s['rows']} 条，国服 {s['from_cn']} 条，日服自带简中 {s['from_jp_chs']} 条，"
-              f"相对原版修改 {s['changed']} 条，未匹配 {len(s['untranslated'])} 条。")
-        print(f"账号 SDK 字典：共 {u['rows']} 条，相对原版修改 {u['changed']} 条，原文相同 {u['identical']} 条，"
-              f"日文空值 {u['empty_jp']} 条，缺译 {len(u['missing_chs'])} 条，格式不匹配 {len(u['token_mismatch'])} 条。")
-        print("当前范围为上述内置资源。资源包中的剧情、任务、物品与热更 UI 文本尚未安装汉化。")
-    descriptions = {"plan": "预览完成，未写入游戏。", "applied": "替换完成，回读校验通过。",
-                    "restored": "还原完成，SHA-256 与备份的原版一致。", "official": "当前文件已是启动器清单中的原版。",
-                    "no_backup": "此安装尚无本工具的备份记录。", "already_applied": "当前已经是本次生成的汉化版本。",
-                    "unchanged": "所有支持的字段已匹配，无需写入。"}
-    print(descriptions[result["action"]])
-    if "backup" in result:
-        print(f"原版备份：{result['backup']}")
-
-
 def main(argv=None):
-    cli = argparse.ArgumentParser(description="从本机国服构建日服简中内置文字补丁，可还原。")
-    cli.add_argument("action", choices=("plan", "apply", "restore", "inventory"))
-    for region in DEFAULTS:
-        cli.add_argument("--" + region.lower(), type=Path, default=DEFAULTS[region], help=f"{region} 游戏安装路径")
-    cli.add_argument("--state", type=Path, default=PROJECT / "local-state", help="本地备份和操作记录目录")
-    args = cli.parse_args(argv)
-    jp = data_dir(args.jp, "JP")
-    install = Installation(jp, args.state)
-    if args.action == "inventory":
-        from inventory import inventory
-        roots = {"JP": jp, "CN": data_dir(args.cn, "CN")}
-        if args.tw.exists():
-            roots["TW"] = data_dir(args.tw, "TW")
-        print(json.dumps(inventory(roots), ensure_ascii=False, indent=2))
-    elif args.action == "plan":
-        show(install.translate(data_dir(args.cn, "CN"), False))
-    else:
-        with exclusive(install.lock_directory):
-            result = install.restore() if args.action == "restore" else install.translate(data_dir(args.cn, "CN"), True)
-        show(result)
+    from full_translation import main as run_translation
+    return run_translation(argv)
 
 
 if __name__ == "__main__":

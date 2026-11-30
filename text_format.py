@@ -4,7 +4,7 @@ import re
 
 
 _TOKEN = re.compile(
-    r"\{[^{}\r\n]+\}|%(?:\d+\$)?[-+0 #]*\d*(?:\.\d+)?[A-Za-z]|"
+    r"\{[^{}\r\n]+\}|%(?:\d+\$)?[-+0 #]*\d*(?:\.\d+)?[diuoxXfFeEgGaAcspn]|"
     r"</?[A-Za-z][^>\r\n]*>|https?://[^\s<>]+"
 )
 

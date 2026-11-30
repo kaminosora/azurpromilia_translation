@@ -108,7 +108,7 @@ class StringPool:
         return self.data[start + 4:end].decode("utf-8")
 
 
-def read_rows(data, offset, pool):
+def row_locations(data, offset):
     length = U32.unpack_from(data, offset)[0]
     start = offset + 4
     end = start + length
@@ -121,19 +121,22 @@ def read_rows(data, offset, pool):
     pos += 8 + index_size
     count = records - 3
     check((not count or stride == ROW.size) and pos + count * ROW.size == end, "语言表行宽或行数与文件不符")
-    rows = {}
+    seen = set()
     for _ in range(count):
         row_id, string_id = ROW.unpack_from(data, pos)
-        check(row_id not in rows, f"同一张表内行号 {row_id} 重复")
-        rows[row_id] = pool.text(string_id)
+        check(row_id not in seen, f"同一张表内行号 {row_id} 重复")
+        seen.add(row_id)
+        yield row_id, string_id, pos + 8
         pos += ROW.size
-    return rows
+
+
+def read_rows(data, offset, pool):
+    return {key: pool.text(string_id) for key, string_id, _ in row_locations(data, offset)}
 
 
 def export(jp_table, jp_pool, cn_table, cn_pool, output):
     inputs = (jp_table, jp_pool, cn_table, cn_pool)
     check(output.suffix.lower() == ".jsonl", "输出必须是 .jsonl 文件")
-    check(output.suffix.lower() == ".jsonl", "请为对照字典指定 .jsonl 输出文件")
     check(not output.exists() or not any(output.samefile(path) for path in inputs), "输出路径与输入文件相同")
     with ExitStack() as stack:
         jp, jp_strings, cn, cn_strings = [open_data(stack, path) for path in inputs]

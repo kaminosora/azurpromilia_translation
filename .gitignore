@@ -4,6 +4,7 @@
 !/.gitattributes
 !/README.md
 !/*.py
+!/*.ps1
 !/*.cmd
 !/tests/
 !/tests/*.py

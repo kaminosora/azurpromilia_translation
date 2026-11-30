@@ -22,8 +22,8 @@ class _Asset:
     length: int
 
 
-def find_text_asset(data: bytes, name: str) -> _Asset:
-    # Unity SerializedFile v22, little-endian metadata, stripped type trees.
+def serialized_objects(data: bytes):
+    """Read a little-endian v22 Unity SerializedFile, with or without type trees."""
     if len(data) < 64 or struct.unpack_from(">I", data, 8)[0] != 22 or data[16] != 0:
         raise ValueError("不支持的 Unity SerializedFile 版本或字节序")
     metadata_size, file_size, data_base = struct.unpack_from(">IQQ", data, 20)
@@ -31,7 +31,7 @@ def find_text_asset(data: bytes, name: str) -> _Asset:
     if file_size != len(data) or not 64 <= limit <= data_base <= file_size:
         raise ValueError("Unity 文件头的长度或元数据范围无效")
     engine_end = data.find(b"\0", 48, min(limit, 180))
-    if engine_end < 0 or engine_end + 10 > limit or data[engine_end + 5] != 0:
+    if engine_end < 0 or engine_end + 10 > limit or data[engine_end + 5] not in (0, 1):
         raise ValueError("不支持的 Unity 类型树布局")
     count = struct.unpack_from("<i", data, engine_end + 6)[0]
     pos = engine_end + 10
@@ -44,15 +44,21 @@ def find_text_asset(data: bytes, name: str) -> _Asset:
         class_id = struct.unpack_from("<i", data, pos)[0]
         classes.append(class_id)
         pos += 23 + (16 if class_id == 114 else 0)
+        if data[engine_end + 5]:
+            if pos + 8 > limit:
+                raise ValueError("Unity 类型树不完整")
+            nodes, strings = struct.unpack_from("<II", data, pos)
+            pos += 8 + 32 * nodes + strings
+            if pos + 4 > limit:
+                raise ValueError("Unity 类型树超出范围")
+            pos += 4 + 4 * struct.unpack_from("<I", data, pos)[0]
     if pos + 4 > limit:
         raise ValueError("Unity 对象表不完整")
     objects = struct.unpack_from("<i", data, pos)[0]
     pos = (pos + 7) & ~3
     if not 0 < objects <= (limit - pos) // 24:
         raise ValueError("Unity 对象表长度无效")
-    encoded_name = name.encode("utf-8")
-    prefix_size = 8 + ((len(encoded_name) + 3) & ~3)
-    matches = []
+    entries = []
     ranges = []
     for record in range(pos, pos + 24 * objects, 24):
         relative, size, type_index = struct.unpack_from("<QIi", data, record + 8)
@@ -61,7 +67,20 @@ def find_text_asset(data: bytes, name: str) -> _Asset:
             raise ValueError("Unity 对象指向无效位置或类型")
         if size:
             ranges.append((start, start + size))
-        if classes[type_index] != 49 or size < prefix_size:
+        entries.append((classes[type_index], record, start, size))
+    ranges.sort()
+    if any(left[1] > right[0] for left, right in zip(ranges, ranges[1:])):
+        raise ValueError("Unity 对象数据范围发生重叠")
+    return data_base, entries
+
+
+def find_text_asset(data: bytes, name: str) -> _Asset:
+    encoded_name = name.encode("utf-8")
+    prefix_size = 8 + ((len(encoded_name) + 3) & ~3)
+    matches = []
+    data_base, objects = serialized_objects(data)
+    for class_id, record, start, size in objects:
+        if class_id != 49 or size < prefix_size:
             continue
         if struct.unpack_from("<I", data, start)[0] != len(encoded_name):
             continue
@@ -72,9 +91,6 @@ def find_text_asset(data: bytes, name: str) -> _Asset:
         if ((length + 3) & ~3) + prefix_size != size:
             raise ValueError(f"{name} 的 TextAsset 对象结构已变化")
         matches.append(_Asset(record, data_base, start, size, payload_at, length))
-    ranges.sort()
-    if any(left[1] > right[0] for left, right in zip(ranges, ranges[1:])):
-        raise ValueError("Unity 对象数据范围发生重叠")
     if len(matches) != 1:
         raise ValueError(f"没有找到唯一的 {name} TextAsset")
     return matches[0]
@@ -136,11 +152,11 @@ def replace_text_asset(data: bytes, asset: _Asset, payload: bytes) -> bytes:
     return bytes(result)
 
 
-def build_startup(jp: bytes, cn: bytes) -> tuple[bytes, dict]:
+def build_startup(jp: bytes, cn: bytes, name: str = "builtInLangString") -> tuple[bytes, dict]:
     """Return patched JP resources.assets bytes and key counts. No disk I/O."""
-    target = find_text_asset(jp, "builtInLangString")
+    target = find_text_asset(jp, name)
     header, rows, text, bom = _table(jp, target)
-    donor_header, donor_rows, _, _ = _table(cn, find_text_asset(cn, "builtInLangString"))
+    donor_header, donor_rows, _, _ = _table(cn, find_text_asset(cn, name))
     dest, fallback, source = header.index("jp"), header.index("chs"), donor_header.index("chs")
     stats = {"rows": len(rows), "from_cn": 0, "from_jp_chs": 0, "changed": 0, "untranslated": []}
     fragments = []
@@ -172,7 +188,7 @@ def build_startup(jp: bytes, cn: bytes) -> tuple[bytes, dict]:
     fragments.append(text[cursor:])
     payload = "".join(fragments).encode("utf-8-sig" if bom else "utf-8")
     result = replace_text_asset(jp, target, payload)
-    check_header, check_rows, _, _ = _table(result, find_text_asset(result, "builtInLangString"))
+    check_header, check_rows, _, _ = _table(result, find_text_asset(result, name))
     if header != check_header or list(rows) != list(check_rows):
         raise ValueError("写回验证失败，启动文字的表头或键发生变化")
     for key, (before, _) in rows.items():
