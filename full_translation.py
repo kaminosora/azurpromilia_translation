@@ -21,7 +21,8 @@ from ui_assets import _dictionary, build_ui_patch
 MODULES = ("full_translation.py", "gameplay.py", "gametables.py", "local_catalog.py", "shared_text.py",
            "startup.py", "ui_assets.py", "text_format.py", "static_ui.py", "static_ui.ps1", "graphics_media.py",
            "graphics_textures.py", "graphics_reviewed.py", "graphics_prefabs.py", "graphics_atlases.py",
-           "game_fonts.py", "translate.py", "extra_words.py", "reviewed_equivalents.py")
+           "game_fonts.py", "translate.py", "extra_words.py", "reviewed_equivalents.py", "graphics_fitted_titles.py",
+           "coverage_report.py", "graphics_atlas_fit.py")
 
 
 def fingerprint(regions):
@@ -33,6 +34,9 @@ def fingerprint(regions):
         data = {p.relative_to(root).as_posix(): local_catalog.digest(p) for p in sorted(files)}
         if region == "JP":
             data["../manifest.json"] = local_catalog.digest(root.parent / "manifest.json")
+            player = root.parent / "UnityPlayer.dll"
+            if player.is_file():
+                data["../UnityPlayer.dll"] = local_catalog.digest(player)
         else:
             data[TARGET] = local_catalog.digest(root / TARGET)
         inputs[region] = data
@@ -61,6 +65,7 @@ def build_stage(regions, destination, temp, inputs):
     from graphics_textures import build_textures
     from graphics_prefabs import build_prefabs
     from graphics_atlases import build_atlases
+    from graphics_atlas_fit import build_atlas_fit
     from game_fonts import build_fonts
     jp, cn = regions["JP"], regions["CN"]
     files = destination / "files"
@@ -113,11 +118,14 @@ def build_stage(regions, destination, temp, inputs):
     report["texture_selection"] = {}
     report["prefab_selection"] = {}
     report["atlas_selection"] = {}
+    report["atlas_fit_selection"] = {}
     producers = (("static_ui", lambda: build_static_ui(jp, cn, regions.get("TW"), files, font_chars=font_chars)),
                  ("textures", lambda: build_textures(jp, cn, regions.get("TW"), files, report=report["texture_selection"])),
                  ("prefabs", lambda: build_prefabs(jp, cn, files, report["prefab_selection"])),
                  ("atlases", lambda: build_atlases(jp, cn, regions.get("TW"), files, report=report["atlas_selection"],
                                                    atlas_paths=report["texture_selection"]["atlas_paths"])),
+                 ("atlas_fit", lambda: build_atlas_fit(jp, cn, regions.get("TW"), files, previous=report["atlases"],
+                                                       report=report["atlas_fit_selection"])),
                  ("fonts", lambda: build_fonts(jp, cn, temp, files, font_chars)),
                  ("media", lambda: build_story_videos(jp, cn, temp, files, report=report["media_selection"])))
     by_path = {entry["path"]: entry for entry in entries}
@@ -141,10 +149,16 @@ def build_stage(regions, destination, temp, inputs):
                 entries.append(item)
                 by_path[path] = item
     update_picture_report(report)
+    atlas_labels = {(name, key) for selection in (report["atlas_selection"], report["atlas_fit_selection"])
+                   for name, layers in selection["layers"].items() for labels in layers.values()
+                   for key, status in labels.items() if status == "replaced"}
+    report["unique_atlas_labels"] = len(atlas_labels)
     validate_files(destination, jp, entries)
     plan = {"schema": 1, "manifests": manifests, "versions": versions, "entries": entries}
     for name, obj in (("report.json", report), ("plan.json", plan)):
         (destination / name).write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
+    from coverage_report import summary
+    (destination / "coverage.md").write_text(summary(report, plan), encoding="utf-8")
 
 
 def update_picture_report(report):
@@ -211,8 +225,11 @@ def describe(stage):
             print(f"{part.get('layer', '')} {part.get('kind', '静态文字')}：{s.get('rows', 0):,} 键，"
                   f"改写 {s.get('changed', 0):,} 条。")
     print(f"已生成 {len(plan['entries'])} 个游戏资源文件。详细逐表统计：{stage / 'report.json'}")
+    if (stage / "coverage.md").is_file():
+        print(f"本次覆盖摘要：{stage / 'coverage.md'}")
     pictures = report.get("texture_selection", {}).get("counts", {}).get("replaced", 0)
-    print(f"已处理 {pictures} 个地区图片路径、图集内另有 {report.get('atlas_selection', {}).get('changed', 0)} 个字标，"
+    labels = report.get("unique_atlas_labels", report.get("atlas_selection", {}).get("changed", 0))
+    print(f"已处理 {pictures} 个地区图片路径、图集内另有 {labels} 个字标，"
           f"以及 {len(report['media'])} 段本地化剧情视频。")
     for part in report["fonts"]:
         f = part["stats"]

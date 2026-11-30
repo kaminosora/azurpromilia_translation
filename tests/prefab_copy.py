@@ -61,7 +61,8 @@ def check_sprite(old, new, tex_id, official):
 
 def qa(stage, jp, cn, version):
     UnityPy.config.FALLBACK_UNITY_VERSION = version
-    receipts, _ = json.loads((stage / "result.json").read_bytes())
+    combined = json.loads((stage / "report.json").read_bytes()) if (stage / "report.json").exists() else {}
+    receipts = combined["prefabs"] if combined else json.loads((stage / "result.json").read_bytes())[0]
     paths = {path: src for group in artwork_groups() for path, src in group.items()}
     jp_items, cn_items = {}, {}
     for layer in ("active", "builtin"):
@@ -145,8 +146,14 @@ def qa(stage, jp, cn, version):
         for path, spans in visited.items():
             original_pack, new_pack = (jp / path).read_bytes(), (stage / "files" / path).read_bytes()
             check(len(original_pack) == len(new_pack), "物理包长度改变")
+            for family in ("textures", "atlases", "atlas_fit", "static_ui"):
+                for item in combined.get(family, []):
+                    if item["relative_path"] != path:
+                        continue
+                    adjacent = item.get("segments", [edit["segment"] for edit in item.get("edits", [])])
+                    spans.extend((offset, offset + length) for offset, length in adjacent)
             end = 0
-            for start, until in sorted(spans):
+            for start, until in sorted(set(spans)):
                 check(start >= end and original_pack[end:start] == new_pack[end:start], "相邻资源段受到影响")
                 end = until
             check(original_pack[end:] == new_pack[end:], "相邻尾段受到影响")

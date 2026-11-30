@@ -59,6 +59,21 @@ class NativeTransactionTests(unittest.TestCase):
     def restore(self):
         return native.restore(self.jp, self.state)
 
+    def test_player_revision_is_checked_without_allowing_player_edits(self):
+        path = self.jp.parent / "UnityPlayer.dll"
+        path.write_bytes(b"player A")
+        plan = self.stage / "plan.json"
+        metadata = json.loads(plan.read_bytes())
+        metadata.setdefault("manifests", {})["../UnityPlayer.dll"] = sha(path.read_bytes())
+        plan.write_text(json.dumps(metadata))
+        path.write_bytes(b"player B")
+        with self.assertRaises(ValueError):
+            self.install()
+        self.check(self.originals)
+        entry = dict(metadata["entries"][0], path="../UnityPlayer.dll")
+        with self.assertRaises(ValueError):
+            native.checked_entries({"schema": 1, "entries": [entry]})
+
     def test_apply_upgrade_drop_restore(self):
         self.assertEqual(self.install()["files"], 3)
         self.check(self.contents)

@@ -4,6 +4,8 @@ import hashlib
 from functools import lru_cache
 from pathlib import Path
 
+from graphics_fitted_titles import BUILTIN_BANNER_PAIRS
+
 
 HOME_JP = "Assets/Arts/UI/LangRes/jp/Icon/HomeCollectionIcon/"
 HOME_CN = "Assets/Arts/UI/Icon/HomeCollectionIcon/"
@@ -55,12 +57,12 @@ STANDALONE = frozenset(HOME_JP + name for name in HOME_NAMES) | frozenset((
 
 SURVEY_COMPONENTS = frozenset(s for s in STANDALONE if "/ActivitySurvey/" in s)
 
-SMALL_BANNERS = frozenset(f"UI/Texture/MainBanner/tex_main_banner_{number}.png"
-                          for number in (208, 210, 212, 213))
+SMALL_BANNERS = frozenset(f"UI/Texture/MainBanner/tex_main_banner_{name}.png"
+                          for name in ("208", "210", "212", "213", "gacha_2001"))
 
 
 def compact_banner(suffix, parts, pixels):
-    """Retain alpha and reduce RGB to the nearest six-bit value for four reviewed banners."""
+    """Retain alpha and reduce RGB to the nearest six-bit value for reviewed banners."""
     width, height = parts["dimensions"]
     if suffix not in SMALL_BANNERS or parts["format"] != 4 or len(pixels) != width * height * 4:
         return None
@@ -329,4 +331,7 @@ def retained_outcome(suffix, target, digest):
 
 def banner_is_current(suffix, target, donor, jp_digest, cn_digest):
     expected = BANNER_PAIRS.get(suffix)
-    return expected is None or expected == (jp_digest(target), cn_digest(donor))
+    if expected is None:
+        return True
+    pair = (jp_digest(target), cn_digest(donor))
+    return pair == expected or pair == BUILTIN_BANNER_PAIRS.get(suffix)

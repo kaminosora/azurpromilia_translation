@@ -6,6 +6,7 @@ import struct
 import tempfile
 from pathlib import Path
 
+from graphics_fitted_titles import fit_title
 from graphics_reviewed import (HOME_CN, HOME_JP, HOME_NAMES, HOME_SPRITES, STANDALONE, SURVEY_COMPONENTS,
                                banner_is_current, compact_banner, retained_outcome, segment_reader)
 from local_catalog import _manifest, reader_command
@@ -268,20 +269,24 @@ def build_textures(jp, cn, tw, stage_files, *, original_path=None, report=None):
                 except ValueError as exc:
                     if "超过清单为该资源预留的空间" not in str(exc):
                         raise
-                    fallback = compact_banner(suffix, right, pixels)
-                    if fallback is None:
-                        outcome.update(status="skipped", reason="正常编码后超出清单预留的资源段容量")
-                        continue
-                    compact, error = fallback
-                    left["stream"].write_bytes(compact)
-                    try:
-                        segment = _repack(directory, jnodes, slot)
-                    except ValueError as retry_exc:
-                        if "超过清单为该资源预留的空间" not in str(retry_exc):
-                            raise
-                        outcome.update(status="skipped", reason="保留透明度且限制 RGB 误差后仍超出资源段容量")
-                        continue
-                    outcome.update(rgb_max_error=error, alpha_exact=True)
+                    segment = fit_title(suffix, jp, directory, other, jnodes, jasset, slot)
+                    if segment is not None:
+                        outcome.update(optional_type_tree_omitted=True, pixel_exact=True)
+                    else:
+                        fallback = compact_banner(suffix, right, pixels)
+                        if fallback is None:
+                            outcome.update(status="skipped", reason="标准编码超出预留空间，当前素材或播放器不适用精确版本回退")
+                            continue
+                        compact, error = fallback
+                        left["stream"].write_bytes(compact)
+                        try:
+                            segment = _repack(directory, jnodes, slot)
+                        except ValueError as retry_exc:
+                            if "超过清单为该资源预留的空间" not in str(retry_exc):
+                                raise
+                            outcome.update(status="skipped", reason="保留透明度且限制 RGB 误差后仍超出资源段容量")
+                            continue
+                        outcome.update(rgb_max_error=error, alpha_exact=True)
                 pending.append((layer, suffix, address, path, target, segment, left["dimensions"]))
                 outcome.update(status="replaced", rule="numbered_family" if suffix not in SUFFIXES and suffix not in STANDALONE else "reviewed")
                 ready.add(suffix)

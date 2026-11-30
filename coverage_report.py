@@ -1,0 +1,46 @@
+"""Write a readable overview alongside the detailed native resource plan."""
+
+
+def summary(report, plan):
+    layer = report["active"]
+    v = plan["versions"]["active"]
+    counts = layer["counts"]
+    changed = counts.get("translated", 0) + counts.get("reviewed_interaction", 0)
+    table = layer["by_table"]
+    lines = ["# 本版本汉化范围", "", f"日服热更 {v['JP']}，国服热更 {v['CN']}。"
+             f"共生成 {len(plan['entries'])} 个日服资源文件。", "",
+             f"主表共有 {layer['tables']} 张语言表、{layer['rows']:,} 行。"
+             f"其中 {changed:,} 行实际写入中文，{counts.get('identical', 0):,} 行原文相同，"
+             f"{counts.get('empty_jp', 0):,} 行是日服空槽。", "",
+             "| 部分常用文本 | 改写行数 |", "| --- | ---: |"]
+    for name, label in (("story_text","剧情台词"), ("story_convenient","剧情简易对话"),
+                        ("task_target","任务目标"), ("common_item","通用物品"),
+                        ("skill","技能"), ("skill_level","技能等级说明")):
+        if name in table:
+            lines.append(f"| {label}（`{name}`） | {table[name].get('translated', 0):,} |")
+    lines += ["", "## 主表保留原因", "",
+              "| 原因 | 行数 |", "| --- | ---: |"]
+    for key, label in (("jp_not_implemented","日服标注未实装"),("regional_price","地区金额"),
+                       ("regional_service","渠道或发行差异"),("number_mismatch","未能确认数字等值"),
+                       ("format_mismatch","未能确认格式或参数兼容"),("jp_only","仅日服有此键"),
+                       ("empty_cn","国服缺译")):
+        lines.append(f"| {label} | {counts.get(key, 0):,} |")
+    lines += ["", "非空保留行的日文、国服原文与 64 位行号见 [逐行清单](retained-active.jsonl)。", "",
+              "## 界面、图片与字体", ""]
+    for part in report["static_ui"]:
+        for edit in part["edits"]:
+            stat = edit["stats"]
+            label = "内置" if edit["layer"] == "builtin" else "热更"
+            kind = "静态界面" if edit["kind"] == "static" else "更新提示"
+            lines.append(f"- {label}{kind}共 {stat['rows']:,} 键，改写 {stat['changed']:,} 条。")
+    pics = report["texture_selection"]
+    lines += [f"- 已处理 {pics['counts'].get('replaced',0)} 个地区图片路径。"
+              f"检查清单共 {pics['candidate_images']} 个，包含同图、装饰和未能适配的项目。",
+              f"- 已换入 {report['unique_atlas_labels']} 个图集字标。",
+              f"- 本次写入 {len(report['media'])} 段剧情视频，另有 {len(report['media_selection']['skipped'])} 段保留日服画面。"]
+    for part in report["fonts"]:
+        s = part["stats"]
+        lines.append(f"- 字体 `{s['font']}` 补入 {s['added']:,} 个字形，核对字集还有 {s['remaining']:,} 个缺字。")
+    lines += ["", "全部逐表统计和按资源分类的原因见 [详细报告](report.json)。"
+              "以上数字来自本机资源回读。实际页面还可能使用服务器下发的文字或其他素材。", ""]
+    return "\n".join(lines)

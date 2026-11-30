@@ -19,6 +19,7 @@ BUNDLE = r"[A-Za-z0-9_-]+\.r"
 RESOURCE = re.compile(rf"(?:StreamingAssets/\.res/(?P<builtin>{PKG})/{BUNDLE}|\.res/(?P<cache>{PKG})/BundleFiles/{BUNDLE}|resources\.assets)")
 MANIFEST = re.compile(rf"(?:StreamingAssets/\.res/{PKG}|\.res/{PKG}/ManifestFiles)/[A-Za-z0-9_.-]+\.(?:bytes|hash|version|json)")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+CLIENT_METADATA = {"../manifest.json", "../UnityPlayer.dll"}
 
 
 def require(ok, message):
@@ -71,7 +72,7 @@ def checked_manifests(mapping):
     seen = set()
     for raw, h in mapping.items():
         name = raw.replace("\\", "/")
-        require((name == "../manifest.json" or MANIFEST.fullmatch(name)) and name.lower() not in seen,
+        require((name in CLIENT_METADATA or MANIFEST.fullmatch(name)) and name.lower() not in seen,
                 f"无效或重复的版本清单路径：{name}")
         require(isinstance(h, str) and SHA256.fullmatch(h), f"版本清单摘要无效：{name}")
         seen.add(name.lower())
@@ -98,7 +99,7 @@ def identity(jp, entries, expected):
                     names.add(rel)
     actual = {}
     for name in sorted(names):
-        path = local_path(jp.parent, "manifest.json") if name == "../manifest.json" else local_path(jp, name)
+        path = local_path(jp.parent, name[3:]) if name in CLIENT_METADATA else local_path(jp, name)
         actual[name] = digest(path)
     return {"hashes": actual, "revisions": revisions}
 
