@@ -1,0 +1,9 @@
+# Only source, documentation, launchers and tests belong in the repository.
+*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/*.py
+!/*.cmd
+!/tests/
+!/tests/*.py
