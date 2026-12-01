@@ -1,0 +1,80 @@
+import io
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+import launch_preflight
+from native_install import NativeInstallation
+import update_workflow as workflow
+
+
+class UpdateWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.jp = root / 'AZUPRO_JP' / 'AzurPromiliaJP_Data'
+        self.jp.mkdir(parents=True)
+        (self.jp / 'resources.assets').write_bytes(b'original')
+        self.state = root / 'state'
+        self.install = NativeInstallation(self.jp, self.state)
+        self.closed = patch.object(workflow, 'closed_game').start()
+        patch.object(launch_preflight, 'closed_game').start()
+        self.addCleanup(patch.stopall)
+
+    def test_interrupted_preparation_can_resume_and_blocks_early_apply(self):
+        with patch.object(NativeInstallation, 'restore', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            workflow.prepare_update(self.jp, self.state)
+        self.assertEqual(workflow.pending_update(self.install), 'preparing')
+        for finish in (True, False):
+            with self.assertRaisesRegex(ValueError, '准备未完成'):
+                workflow.ensure_install_allowed(self.install, finish)
+        self.assertEqual(workflow.prepare_update(self.jp, self.state)['action'], 'no_backup')
+        with self.assertRaisesRegex(ValueError, '更新后替换'):
+            workflow.ensure_install_allowed(self.install, False)
+        workflow.ensure_install_allowed(self.install, True)
+        workflow.finish_if_pending(self.install, False)
+        self.assertEqual(workflow.pending_update(self.install), 'ready')
+        workflow.finish_if_pending(self.install, True)
+        self.assertIsNone(workflow.pending_update(self.install))
+
+    def test_new_manifest_leaves_hold_until_local_recovery_succeeds(self):
+        changed = {'action': 'version_changed', 'still_patched': ['example.r']}
+        with patch.object(NativeInstallation, 'restore', return_value=changed), self.assertRaisesRegex(ValueError, 'example.r'):
+            workflow.prepare_update(self.jp, self.state)
+        self.assertEqual(workflow.pending_update(self.install), 'preparing')
+        with patch.object(NativeInstallation, 'restore', side_effect=[changed, dict(changed, still_patched=[])]), \
+             patch('targeted_recovery.recover', return_value={'files': 1}):
+            result = workflow.prepare_update(self.jp, self.state, recover=True)
+        self.assertEqual(result['targeted_recovery']['files'], 1)
+        self.assertEqual(workflow.pending_update(self.install), 'ready')
+
+    def test_original_files_can_be_handed_to_official_updater_with_paused_download(self):
+        with patch.object(NativeInstallation, 'load', return_value={'entries': [{'path': 'resources.assets'}]}), \
+             patch.object(workflow, 'target_partials', return_value=['.res/test/TempFiles/bundle.part']), \
+             patch.object(NativeInstallation, 'inspect_files', return_value=[{'status': 'original'}]), \
+             patch.object(NativeInstallation, 'restore') as restore:
+            result = workflow.prepare_update(self.jp, self.state)
+        self.assertEqual(result['action'], 'official')
+        self.assertTrue(result['pending_downloads'])
+        restore.assert_not_called()
+
+    def test_launch_with_unknown_update_requires_completed_preparation(self):
+        name = 'AZUPRO_JP_Gamelauncher'
+        path = self.jp.parent.parent / name / (name + '.exe')
+        path.parent.mkdir()
+        path.touch()
+        with patch('official_update.inspect_updates', return_value={}), patch('official_update.format_report', return_value='未知'), \
+             patch('public_notices.update_notices', side_effect=OSError('连接超时')), \
+             patch('launch_preflight.subprocess.Popen') as launch, redirect_stdout(io.StringIO()):
+            launch_preflight.run(self.jp, self.state, launch=False)
+            self.assertIsNone(workflow.pending_update(self.install))
+            launch.assert_not_called()
+            with patch.object(NativeInstallation, 'restore', side_effect=ValueError('更新期间')), self.assertRaises(ValueError):
+                launch_preflight.run(self.jp, self.state, launch=True)
+            launch.assert_not_called()
+            launch_preflight.run(self.jp, self.state, launch=True)
+            launch.assert_called_once_with([str(path)], cwd=path.parent)
+        self.assertEqual(workflow.pending_update(self.install), 'ready')

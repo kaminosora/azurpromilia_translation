@@ -6,12 +6,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
 import urllib.request
 import zipfile
+
+from version_preflight import selected_manifest as _manifest
 
 
 ROOT = Path(__file__).resolve().parent
@@ -32,7 +33,7 @@ def digest(path):
     return result.hexdigest()
 
 
-def _library():
+def _library(*, offline=False):
     CACHE.mkdir(parents=True, exist_ok=True)
     dll = CACHE / "AzurPromiliaJP2TC.dll"
     if dll.is_file() and digest(dll) == DLL_HASH:
@@ -41,6 +42,8 @@ def _library():
     with tempfile.TemporaryDirectory(dir=CACHE) as work:
         staged = Path(work)
         if not archive.is_file() or digest(archive) != ARCHIVE_HASH:
+            if offline:
+                raise ValueError("本机缺少可校验的缓存资源格式库，无法离线核对包清单")
             request = urllib.request.Request(URL, headers={"User-Agent": "AzurPromiliaTranslation/1"})
             with urllib.request.urlopen(request, timeout=45) as response:
                 data = response.read(160129)
@@ -57,7 +60,7 @@ def _library():
     return dll
 
 
-def reader_command(script, params):
+def reader_command(script, params, *, offline=False):
     """Run an internal PowerShell snippet with the public assembly loaded and $p arguments."""
     pwsh = shutil.which("pwsh")
     if not pwsh:
@@ -67,7 +70,7 @@ def reader_command(script, params):
     if not pwsh:
         raise ValueError("资源格式库需要 PowerShell 7.4 或更新版本（pwsh.exe）")
     env = os.environ.copy()
-    env["AZP_READER_DLL"] = str(_library())
+    env["AZP_READER_DLL"] = str(_library(offline=offline))
     env["AZP_READER_ARGS"] = json.dumps(params, ensure_ascii=True, default=str)
     prefix = """
 $ErrorActionPreference = 'Stop'
@@ -130,32 +133,6 @@ if (!$index.LangTables.ContainsKey($p.locale)) { throw "Missing locale: $($p.loc
   table_count=$index.LangTables[$p.locale].Count; pool_count=$pool.Count;
   table_sha=$tableHash; pool_sha=$poolHash} | ConvertTo-Json -Compress
 """
-
-
-def _manifest(data_dir, package, layer):
-    builtin = data_dir / "StreamingAssets" / ".res" / package
-    active = data_dir / ".res" / package / "ManifestFiles"
-    pattern = f"*_{package}_*"
-    def revisions(directory):
-        return {p.with_suffix("") for p in directory.glob(pattern) if p.suffix in (".bytes", ".hash")}
-    candidates = revisions(active) if layer == "active" else set()
-    if not candidates:
-        candidates = revisions(builtin)
-    keys = [(p, re.fullmatch(r"(.+)_(\d+)", p.name)) for p in candidates]
-    if not keys or any(m is None for _, m in keys) or len({m[1] for _, m in keys}) != 1:
-        raise ValueError(f"{package} 的 {layer} 层资源清单版本无法唯一判定")
-    newest = max(int(m[2]) for _, m in keys)
-    selected = [p for p, m in keys if int(m[2]) == newest]
-    if len(selected) != 1:
-        raise ValueError(f"{package} 的 {layer} 层存在同版本的不同清单")
-    path = selected[0].with_suffix(".bytes")
-    if not path.is_file() or not path.with_suffix(".hash").is_file():
-        raise ValueError(f"{package} 的最新版资源清单尚未下载完整")
-    raw = path.read_bytes()
-    expected = path.with_suffix(".hash").read_text(encoding="ascii").strip().lower()
-    if hashlib.md5(raw).hexdigest() != expected:
-        raise ValueError(f"包清单与其发布的 .hash 不匹配：{path.name}")
-    return path, hashlib.sha256(raw).hexdigest()
 
 
 def prepare(data_dir: Path, region: str, layer: str, out_dir: Path, *, allow_missing_table=False):

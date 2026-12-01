@@ -1,0 +1,133 @@
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import zlib
+
+from native_install import NativeInstallation
+import targeted_recovery as recovery
+from translate import crc64xz
+from version_preflight import PACKAGES
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def field(text):
+    raw = text.encode("ascii")
+    return len(raw).to_bytes(2, "little") + raw
+
+
+class TargetedRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.jp = root / "JP" / "AzurPromiliaJP_Data"
+        self.package = "raw_base_package"
+        folder = f".res/{self.package}/BundleFiles/"
+        self.names = ["resources.assets", folder + "kept.r", folder + "retired.r", folder + "changed.r",
+                      folder + "downloaded.r", folder + "missing.r"]
+        self.original = {n: ("old " + n).encode() for n in self.names}
+        self.patched = {n: ("translated " + n).encode() for n in self.names}
+        for name in self.names:
+            path = self.jp / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(self.patched[name])
+        (self.jp / self.names[-2]).write_bytes(b"new official")
+        (self.jp / self.names[-1]).unlink()
+        for package in PACKAGES:
+            for rev, directory in ((1, self.jp / "StreamingAssets/.res" / package),
+                                   (2, self.jp / ".res" / package / "ManifestFiles")):
+                directory.mkdir(parents=True, exist_ok=True)
+                catalog = directory / f"0release_{package}_{rev}.bytes"
+                raw = b"OOY\0" + field("2.3.1") + bytes(11) + field("pipeline") + field(package) + field(str(rev))
+                catalog.write_bytes(raw)
+                catalog.with_suffix(".hash").write_text(hashlib.md5(raw).hexdigest(), encoding="ascii")
+        main = self.original[self.names[0]]
+        self.launcher = self.jp.parent / "manifest.json"
+        self.launcher.write_text(json.dumps({"name": "AZUPRO_JP", "files": [
+            {"path": "/AzurPromiliaJP_Data/resources.assets", "hash": str(crc64xz(main)), "size": str(len(main))}]}))
+        self.install = NativeInstallation(self.jp, root / "state")
+        self.items = [{"path": n, "original_sha256": sha(self.original[n]), "patched_sha256": sha(self.patched[n])}
+                      for n in self.names]
+        for item in self.items:
+            backup = self.install.backup(item)
+            backup.parent.mkdir(exist_ok=True, parents=True)
+            backup.write_bytes(self.original[item["path"]])
+        self.install.journal({"schema": 1, "installation": self.install.location, "phase": "installed",
+                              "manifests": {}, "entries": self.items, "identity": {"hashes": {}, "revisions": []}})
+        self.receipt = self.install.receipt.read_bytes()
+        patch.object(recovery, "closed_game").start()
+        self.records = patch.object(recovery, "pack_records", side_effect=self.current_records).start()
+        self.addCleanup(patch.stopall)
+
+    def current_records(self, groups):
+        records = {}
+        for group in groups.values():
+            self.assertEqual(group["package"], self.package)
+            self.assertEqual(Path(group["catalog"]).parent, self.jp / ".res" / self.package / "ManifestFiles")
+            for filename, name in group["targets"].items():
+                if filename == "retired.r":
+                    continue
+                raw = b"official changed" if filename == "changed.r" else self.original[name]
+                records[name] = {"size": len(raw), "crc": zlib.crc32(raw)}
+        return records
+
+    def test_only_current_authority_and_matching_backups_restore(self):
+        result = recovery.recover(self.install)
+        self.assertEqual(result["restored"], self.names[:2])
+        self.assertEqual(result["still_patched"], self.names[2:4])
+        self.assertEqual([s["path"] for s in result["skipped"]], self.names[2:4])
+        for name in self.names[:2]:
+            self.assertEqual((self.jp / name).read_bytes(), self.original[name])
+        for name in self.names[2:4]:
+            self.assertEqual((self.jp / name).read_bytes(), self.patched[name])
+        self.assertEqual((self.jp / self.names[-2]).read_bytes(), b"new official")
+        self.assertFalse((self.jp / self.names[-1]).exists())
+        self.assertEqual(self.install.receipt.read_bytes(), self.receipt)
+        self.assertEqual(recovery.recover(self.install)["files"], 0)
+
+    def test_active_cache_never_uses_builtin_authority(self):
+        folder = self.jp / ".res" / self.package / "ManifestFiles"
+        for path in folder.iterdir():
+            path.unlink()
+        result = recovery.recover(self.install)
+        self.assertEqual(result["restored"], self.names[:1])
+        self.assertEqual(result["still_patched"], self.names[1:4])
+        self.records.assert_not_called()
+
+    def test_missing_reader_or_bad_backup_skips_independent_files(self):
+        self.records.side_effect = ValueError("offline reader missing")
+        self.install.backup(self.items[0]).write_bytes(b"damaged")
+        result = recovery.recover(self.install)
+        self.assertEqual(result["files"], 0)
+        self.assertEqual(result["still_patched"], self.names[:4])
+        self.assertIn("offline reader missing", result["skipped"][1]["reason"])
+
+    def test_recovery_rechecks_official_evidence_before_atomic_commit(self):
+        copy = recovery.copy_atomically
+        def change_launcher(source, dest, expected, guard):
+            self.launcher.write_text(json.dumps({"name": "AZUPRO_JP", "files": []}))
+            copy(source, dest, expected, guard)
+        with patch.object(recovery, "copy_atomically", side_effect=change_launcher):
+            with self.assertRaisesRegex(ValueError, "清单已变化"):
+                recovery.recover(self.install)
+        for name in self.names[:4]:
+            self.assertEqual((self.jp / name).read_bytes(), self.patched[name])
+
+    def test_interrupted_recovery_only_retries_still_patched_paths(self):
+        copy = recovery.copy_atomically
+        def interrupt(source, dest, expected, guard):
+            if dest == self.jp / self.names[1]:
+                raise KeyboardInterrupt
+            copy(source, dest, expected, guard)
+        with patch.object(recovery, "copy_atomically", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                recovery.recover(self.install)
+        result = recovery.recover(self.install)
+        self.assertEqual(result["restored"], self.names[1:2])
+        self.assertEqual(result["still_patched"], self.names[2:4])

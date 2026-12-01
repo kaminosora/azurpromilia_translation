@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
@@ -20,7 +21,7 @@ def check(ok, message):
         raise ValueError(message)
 
 
-def launch(name, jp, state, stage=None):
+def launch(name, jp, state, stage=None, *, expect_error=None):
     args = [str(PROJECT / name), "--jp", str(jp), "--state", str(state)]
     if stage:
         args += ["--stage", str(stage)]
@@ -33,7 +34,10 @@ def launch(name, jp, state, stage=None):
                             env={**os.environ, "AZP_NO_PAUSE": "1", "PYTHONUTF8": "1"},
                             capture_output=True, encoding="utf-8", errors="replace",
                             creationflags=subprocess.CREATE_NO_WINDOW)
-    if result.returncode:
+    if expect_error:
+        check(bool(result.returncode) and expect_error in result.stderr + result.stdout,
+              f"{name} 未按预期阻止操作：{result.returncode}，{result.stderr}")
+    elif result.returncode:
         raise RuntimeError(f"{name} 返回 {result.returncode}\n{result.stdout}\n{result.stderr}")
     return result.stdout
 
@@ -66,7 +70,28 @@ def metadata_file(jp, name):
     return jp / name
 
 
-def exercise(stage, live, source_state, output=None):
+def simulate_unexpected_update(jp, state, stage, entries):
+    """Simulate a new launcher manifest that still references the same pack contents on this private copy."""
+    launch("一键替换.cmd", jp.parent, state, stage)
+    manifest = jp.parent / "manifest.json"
+    data = json.loads(manifest.read_bytes())
+    data["version"] = str(data["version"]) + ".987654"
+    manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    downloaded = entries[0]
+    target = jp / downloaded["path"]
+    shutil.copyfile(native_install.NativeInstallation(jp, state).backup(downloaded), target)
+    original_time = target.stat().st_mtime_ns
+    output = launch("意外热更后恢复.cmd", jp.parent, state)
+    result = command_result(output, "更新准备结果：")
+    recovered = result["targeted_recovery"]
+    check(result["action"] == "version_changed" and not result["still_patched"], "模拟意外热更后仍有旧补丁")
+    check(set(recovered["restored"]) == {e["path"] for e in entries} - {downloaded["path"]},
+          "定点恢复的目标与模拟更新后留下的补丁不同")
+    check(target.stat().st_mtime_ns == original_time, "定点恢复改写了模拟中已由官方更新完成的文件")
+    return {"restored": recovered["files"], "already_original": downloaded["path"], "remaining": result["still_patched"]}
+
+
+def exercise(stage, live, source_state, output=None, *, simulate_hotfix=False):
     check(os.name == "nt", "此验收需要 Windows 原生 cmd.exe")
     stage = Path(stage).resolve()
     live = data_dir(Path(live), "JP")
@@ -102,7 +127,8 @@ def exercise(stage, live, source_state, output=None):
                                      "original_bytes": dest.stat().st_size, "patched_bytes": source.stat().st_size}
         if not (jp / TARGET).exists():
             shutil.copyfile(live / TARGET, jp / TARGET)
-        for name in sorted(set(identity["revisions"]) | identity["hashes"].keys()):
+        catalogs = {name[:-5] + ".bytes" for name in declared if name.endswith(".hash")}
+        for name in sorted(set(identity["revisions"]) | identity["hashes"].keys() | catalogs):
             dest = metadata_file(jp, name)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(metadata_file(live, name), dest)
@@ -138,11 +164,24 @@ def exercise(stage, live, source_state, output=None):
               "重复安装未识别已有的完整补丁")
         hashes("reapplied_sha256", "patched_sha256")
         check(mtimes == {n: (jp / n).stat().st_mtime_ns for n in mtimes}, "重复应用改写了已匹配的目标")
+        started = time.monotonic()
+        actions["prepare_update"] = command_result(launch("更新前准备.cmd", jp.parent, state), "更新准备结果：")
+        report["prepare_update_seconds"] = round(time.monotonic() - started, 2)
+        check(actions["prepare_update"]["action"] == "restored", "更新前准备未恢复原件")
+        hashes("prepared_update_sha256", "original_sha256")
+        launch("一键替换.cmd", jp.parent, state, stage, expect_error="更新后替换")
+        hashes("blocked_apply_sha256", "original_sha256")
+        actions["finish_update"] = command_result(launch("更新后替换.cmd", jp.parent, state, stage), "安装结果：")
+        check(actions["finish_update"]["action"] == "applied", "更新期结束时未恢复汉化")
+        hashes("after_update_sha256", "patched_sha256")
         actions["restore"] = command_result(launch("一键还原.cmd", jp.parent, state), "还原结果：")
         check(actions["restore"]["action"] == "restored", "还原命令没有恢复已安装的资源")
         hashes("restored_sha256", "original_sha256")
         actions["status_original"] = status("original_sha256")
         check(native_install.identity(jp, entries, declared) == identity, "临时副本的清单发生变化")
+        if simulate_hotfix:
+            actions["unexpected_update"] = simulate_unexpected_update(jp, state, stage, entries)
+            hashes("after_unexpected_update_sha256", "original_sha256")
     check(native_install.digest(plan_path) == stage_id, "验收期间补丁计划发生变化")
     for name, row in report["files"].items():
         check(native_install.digest(native_install.local_path(live, name)) == row["live_sha256"], f"验收期间正式日服文件发生变化：{name}")
@@ -158,9 +197,10 @@ if __name__ == "__main__":
     cli.add_argument("--jp", type=Path, default=DEFAULTS["JP"])
     cli.add_argument("--source-state", type=Path, default=PROJECT / "local-state", help="正式安装已打补丁时，只读核对的原版备份")
     cli.add_argument("--report", type=Path, help="可选的逐文件 JSON 验收报告")
+    cli.add_argument("--simulate-hotfix", action="store_true", help="在副本模拟清单跨版及官方已还原一项，再验证定点恢复")
     args = cli.parse_args()
     if bool(args.stage) == bool(args.stage_dir):
         cli.error("请用位置参数或 --stage 指定一个构建目录")
-    result = exercise(args.stage or args.stage_dir, args.jp, args.source_state, args.report)
+    result = exercise(args.stage or args.stage_dir, args.jp, args.source_state, args.report, simulate_hotfix=args.simulate_hotfix)
     print(json.dumps({"files": len(result["files"]), "commands": result["commands"], "report": str(args.report or "")},
                      ensure_ascii=False, indent=2))

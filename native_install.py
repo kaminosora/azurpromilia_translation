@@ -12,6 +12,7 @@ import sys
 import tempfile
 
 from translate import DEFAULTS, PROJECT, atomic_write, closed_game, data_dir, exclusive
+from version_preflight import ensure_no_target_downloads
 
 
 PKG = r"[a-z0-9_]+_package"
@@ -20,6 +21,10 @@ RESOURCE = re.compile(rf"(?:StreamingAssets/\.res/(?P<builtin>{PKG})/{BUNDLE}|\.
 MANIFEST = re.compile(rf"(?:StreamingAssets/\.res/{PKG}|\.res/{PKG}/ManifestFiles)/[A-Za-z0-9_.-]+\.(?:bytes|hash|version|json)")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 CLIENT_METADATA = {"../manifest.json", "../UnityPlayer.dll"}
+
+
+class CatalogChanged(ValueError):
+    """The local revision marker and its published catalog no longer agree."""
 
 
 def require(ok, message):
@@ -80,6 +85,36 @@ def checked_manifests(mapping):
     return result
 
 
+def revision_paths(jp, packages):
+    for pkg in sorted(packages):
+        for folder in (jp / "StreamingAssets/.res" / pkg, jp / ".res" / pkg / "ManifestFiles"):
+            for path in sorted(folder.glob(f"*_{pkg}_*")):
+                if path.suffix in (".hash", ".version", ".bytes") and path.is_file():
+                    if not re.fullmatch(rf".+_{pkg}_[0-9]+", path.stem):
+                        raise CatalogChanged(f"无法识别资源版本标识：{path}")
+                    yield path.relative_to(jp).as_posix()
+
+
+def verify_catalog(jp, stem):
+    try:
+        catalog = local_path(jp, stem + ".bytes")
+        marker = local_path(jp, stem + ".hash").read_bytes().strip().lower()
+    except FileNotFoundError as exc:
+        raise CatalogChanged(f"本机资源清单缺少配对的 .bytes 或 .hash，请先完成更新：{stem}") from exc
+    fingerprint = hashlib.md5()
+    with catalog.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            fingerprint.update(block)
+    if fingerprint.hexdigest().encode("ascii") != marker:
+        raise CatalogChanged(f"资源清单内容与 .hash 不一致，可能正在热更：{stem}")
+    try:
+        version = local_path(jp, stem + ".version").read_bytes().strip()
+    except FileNotFoundError:
+        return
+    if version != stem.rsplit("_", 1)[1].encode("ascii"):
+        raise CatalogChanged(f"资源清单的 .version 内容与本机版本号不一致：{stem}")
+
+
 def identity(jp, entries, expected):
     names = set(expected)
     if (jp.parent / "manifest.json").is_file():
@@ -87,16 +122,19 @@ def identity(jp, entries, expected):
     # A new hotfix can leave the previous manifest in place. Record the full
     # set of active revision identifiers for every package this plan changes.
     packages = {name for e in entries for name in RESOURCE.fullmatch(e["path"]).groups() if name}
-    revisions = []
-    for pkg in sorted(packages):
-        for folder in (jp / "StreamingAssets/.res" / pkg, jp / ".res" / pkg / "ManifestFiles"):
-            for file in sorted(folder.glob("0release_*")):
-                if file.suffix not in (".hash", ".version", ".bytes") or not file.is_file():
-                    continue
-                rel = file.relative_to(jp).as_posix()
-                revisions.append(rel)
-                if file.suffix != ".bytes" or not file.with_suffix(".hash").is_file():
-                    names.add(rel)
+    revisions = list(revision_paths(jp, packages))
+    for rel in revisions:
+        if not rel.endswith(".bytes") or not (jp / rel).with_suffix(".hash").is_file():
+            names.add(rel)
+    # A declared catalog can influence the plan even without a write to that package.
+    # Keep the serialized identity shape compatible with older recovery receipts.
+    declared_packages = {part for name in expected for part in name.split("/") if re.fullmatch(PKG, part)}
+    check_latest(revision_paths(jp, declared_packages - packages), expected)
+    stems = {name.rsplit(".", 1)[0] for name in expected if re.search(r"_[0-9]+\.(bytes|hash|version)$", name)}
+    for stem in sorted(stems):
+        require(stem + ".hash" in expected or stem + ".bytes" in expected,
+                f"暂存计划缺少该版本清单的内容摘要：{stem}")
+        verify_catalog(jp, stem)
     actual = {}
     for name in sorted(names):
         path = local_path(jp.parent, name[3:]) if name in CLIENT_METADATA else local_path(jp, name)
@@ -104,22 +142,28 @@ def identity(jp, entries, expected):
     return {"hashes": actual, "revisions": revisions}
 
 
-def check_plan_version(actual, declared):
-    require(all(actual["hashes"][k] == v for k, v in declared.items()), "补丁对应的客户端清单已经更新")
+def check_latest(installed_paths, declared):
     # A launcher may add revision N+1 but keep N and its valid digest. Compare
     # revision numbers independently for bundled and cached manifests.
     def latest(paths):
         revisions = {}
         for path in paths:
-            match = re.fullmatch(r"(.+/0release_[A-Za-z0-9_]+)_([0-9]+)\.(?:hash|version|bytes)", path)
+            match = re.fullmatch(r"(.+/[^/]+)_([0-9]+)\.(?:hash|version|bytes)", path)
             if match:
                 family, value = match.groups()
                 revisions[family] = max(int(value), revisions.get(family, -1))
         return revisions
 
-    installed = latest(actual["revisions"])
-    for family, value in latest(declared).items():
-        require(installed.get(family, value) <= value, "本机已有比暂存计划更新的资源版本，请重新生成补丁")
+    installed = latest(installed_paths)
+    planned = latest(declared)
+    for family, value in installed.items():
+        if planned.get(family) != value:
+            raise CatalogChanged("本机资源版本与暂存计划不同，请完成更新后重新生成补丁")
+
+
+def check_plan_version(actual, declared):
+    require(all(actual["hashes"][k] == v for k, v in declared.items()), "补丁对应的客户端清单已经更新")
+    check_latest(actual["revisions"], declared)
 
 
 def copy_atomically(source, destination, expected, guard=None):
@@ -148,7 +192,7 @@ class NativeInstallation:
         location_id = hashlib.sha256(self.location.encode()).hexdigest()[:24]
         self.state = Path(state).resolve() / location_id / "native"
         require(not self.state.is_relative_to(self.jp.parent), "备份目录须位于游戏目录之外")
-        require(self.state.resolve() == self.state and (self.state / "original").resolve() == self.state / "original",
+        require(all(p.resolve() == p for p in (self.state, self.state / "original", self.state / "history")),
                 "备份目录包含目录链接")
         self.lock = Path(tempfile.gettempdir()) / "azurpromilia-translation-locks" / location_id
         self.receipt = self.state / "receipt.json"
@@ -158,6 +202,11 @@ class NativeInstallation:
 
     def journal(self, receipt):
         atomic_write(self.receipt, json.dumps(receipt, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+
+    def archive(self, receipt):
+        data = json.dumps(receipt, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        archive = self.state / "history" / (hashlib.sha256(data).hexdigest() + ".json")
+        atomic_write(archive, data)
 
     def load(self):
         if not self.receipt.exists():
@@ -171,13 +220,60 @@ class NativeInstallation:
         previous = r.get("previous", {})
         require(isinstance(previous, dict) and set(previous) <= {e["path"] for e in r["entries"]} and
                 all(isinstance(v, str) and SHA256.fullmatch(v) for v in previous.values()), "中断恢复记录无效")
+        r["previous"] = previous
         return r
 
     def same_version(self, receipt):
         try:
             return identity(self.jp, receipt["entries"], receipt["manifests"]) == receipt["identity"]
-        except FileNotFoundError:
+        except (FileNotFoundError, CatalogChanged):
             return False
+
+    def inspect_files(self, receipt, *, backups):
+        files = []
+        for item in receipt["entries"]:
+            name = item["path"]
+            try:
+                current = digest(local_path(self.jp, name))
+            except FileNotFoundError:
+                current = None
+            if current is None:
+                status = "missing"
+            elif current == item["original_sha256"]:
+                status = "original"
+            elif current == item["patched_sha256"]:
+                status = "patched"
+            elif current == receipt["previous"].get(name):
+                status = "previous_patch"
+            else:
+                status = "unknown"
+            row = {"path": name, "status": status, "sha256": current}
+            if backups:
+                try:
+                    h = digest(self.backup(item))
+                    row["backup"] = "verified" if h == item["original_sha256"] else "damaged"
+                except FileNotFoundError:
+                    row["backup"] = "missing"
+            files.append(row)
+        return files
+
+    def inspect(self):
+        receipt = self.load()
+        if not receipt:
+            return {"phase": "no_backup", "same_version": None, "files": [], "counts": {}}
+        files = self.inspect_files(receipt, backups=True)
+        counts = {}
+        for item in files:
+            counts[item["status"]] = counts.get(item["status"], 0) + 1
+        return {"phase": receipt["phase"], "same_version": self.same_version(receipt),
+                "files": files, "counts": counts}
+
+    def check_old_version(self, old, planned_originals):
+        residual = [row["path"] for row in self.inspect_files(old, backups=False)
+                    if row["status"] in ("patched", "previous_patch") and
+                    row["sha256"] != planned_originals.get(row["path"])]
+        require(not residual, "旧版本仍有补丁文件，请先运行「意外热更后恢复」核对本机备份，再生成或安装新版。"
+                "已保留旧操作记录，受影响路径：" + "、".join(residual))
 
     def commit_files(self, receipt, sources, field):
         for item in receipt["entries"]:
@@ -191,36 +287,36 @@ class NativeInstallation:
 
             def verify():
                 closed_game()
+                ensure_no_target_downloads(self.jp, [name])
                 require(self.same_version(receipt), "提交期间版本清单发生变化，操作已停止")
                 require(digest(local_path(self.jp, name)) == before, f"提交期间目标发生变化：{name}")
 
             copy_atomically(sources[name], target, item[field], verify)
+        self.verify_result(receipt, field)
+
+    def verify_result(self, receipt, field):
+        ensure_no_target_downloads(self.jp, receipt["entries"])
+        for item in receipt["entries"]:
+            name = item["path"]
+            require(digest(local_path(self.jp, name)) == item[field],
+                    f"整批提交后复核发现文件又被更改：{name}")
         require(self.same_version(receipt), "操作期间游戏已更新，请检查客户端状态")
+        ensure_no_target_downloads(self.jp, receipt["entries"])
 
     def restore(self):
         r = self.load()
         if not r:
             return {"action": "no_backup", "files": 0}
         if not self.same_version(r):
-            remaining, changed, absent = [], [], []
-            for item in r["entries"]:
-                name = item["path"]
-                try:
-                    current = digest(local_path(self.jp, name))
-                except FileNotFoundError:
-                    absent.append(name)
-                    continue
-                if current == item["original_sha256"]:
-                    continue
-                if current in (item["patched_sha256"], r["previous"].get(name)):
-                    remaining.append(name)
-                else:
-                    changed.append(name)
+            files = self.inspect_files(r, backups=False)
+            remaining = [f["path"] for f in files if f["status"] in ("patched", "previous_patch")]
+            changed = [f["path"] for f in files if f["status"] == "unknown"]
+            absent = [f["path"] for f in files if f["status"] == "missing"]
             return {"action": "version_changed", "files": 0, "still_patched": remaining,
                     "updated_or_unknown": changed, "missing": absent,
-                    "message": "资源清单已变更，已保留新版文件。检测到残留时，请在日服启动器中修复游戏文件。"}
+                    "message": "资源清单已变更。若仍有旧补丁，可使用「意外热更后恢复」按新版清单核对本机备份。"}
         sources = {}
-        changes = 0
+        pending = []
         for item in r["entries"]:
             name = item["path"]
             current = digest(local_path(self.jp, name))
@@ -228,16 +324,20 @@ class NativeInstallation:
             require(current in (item["patched_sha256"], item["original_sha256"], r["previous"].get(name)),
                     f"当前文件与本工具记录不同，未还原任何资源：{name}")
             if current != item["original_sha256"]:
-                changes += 1
-                require(digest(sources[name]) == item["original_sha256"], f"原版备份校验失败：{name}")
-        if changes:
+                pending.append(name)
+                require(sources[name].is_file() and digest(sources[name]) == item["original_sha256"],
+                        f"还原需要的原版备份缺失或校验失败：{name}")
+        if pending:
             closed_game()
+            ensure_no_target_downloads(self.jp, r["entries"])
             r["phase"] = "restoring"
             self.journal(r)
             self.commit_files(r, sources, "original_sha256")
+        else:
+            self.verify_result(r, "original_sha256")
         r.update(phase="restored", previous={})
         self.journal(r)
-        return {"action": "restored" if changes else "official", "files": changes}
+        return {"action": "restored" if pending else "official", "files": len(pending)}
 
     def apply(self, stage):
         stage = Path(stage).resolve()
@@ -245,13 +345,30 @@ class NativeInstallation:
         plan = json.loads(local_path(stage, "plan.json").read_bytes())
         entries = checked_entries(plan)
         declared = checked_manifests(plan.get("manifests", {}))
+        require(declared, "暂存计划缺少客户端版本清单")
+        planned_originals = {e["path"]: e["original_sha256"] for e in entries}
+        plan_id = hashlib.sha256(json.dumps([entries, declared, plan.get("versions")],
+                                            sort_keys=True).encode("utf-8")).hexdigest()
         version = identity(self.jp, entries, declared)
         check_plan_version(version, declared)
         old = self.load()
         old_entries = {}
         previous = {}
-        if old and old["phase"] != "restored" and self.same_version(old):
+        previous_version = old is not None and not self.same_version(old)
+        if previous_version:
+            self.check_old_version(old, planned_originals)
+        elif old and old["phase"] != "restored":
+            require(old["phase"] != "restoring", "上次还原尚未完成，请先重新执行一键还原，再安装补丁")
             old_entries = {item["path"]: item for item in old["entries"]}
+            if old["phase"] == "applying":
+                # Receipts from earlier versions do not yet name the plan. Their
+                # only extra rows can be same-version files the update retires.
+                matching = old.get("plan_id") == plan_id if "plan_id" in old else (
+                    old["manifests"] == declared and old.get("versions") == plan.get("versions") and
+                    all(old_entries.get(e["path"]) == e for e in entries) and
+                    all(k in planned_originals or v["original_sha256"] == v["patched_sha256"]
+                        for k, v in old_entries.items()))
+                require(matching, "上次安装尚未完成，请重试原安装计划或先执行一键还原，再切换补丁")
             previous.update(old["previous"])
         sources = {}
         # Return files dropped by a new plan to their original state as part of the same transaction.
@@ -279,9 +396,10 @@ class NativeInstallation:
                 previous[name] = current[name]
             else:
                 previous.pop(name, None)
-        changes = sum(current[i["path"]] != i["patched_sha256"] for i in entries)
-        if changes:
+        pending = [i["path"] for i in entries if current[i["path"]] != i["patched_sha256"]]
+        if pending:
             closed_game()
+        ensure_no_target_downloads(self.jp, entries)
         for item in entries:
             name = item["path"]
             backup = self.backup(item)
@@ -290,9 +408,13 @@ class NativeInstallation:
                 copy_atomically(local_path(self.jp, name), backup, item["original_sha256"])
             else:
                 require(digest(backup) == item["original_sha256"], f"原版备份损坏：{name}")
-        r = {"schema": 1, "installation": self.location, "phase": "applying", "entries": entries,
+        r = {"schema": 1, "installation": self.location, "phase": "applying", "entries": entries, "plan_id": plan_id,
              "previous": previous, "manifests": declared, "identity": version, "versions": plan.get("versions")}
         require(self.same_version(r), "备份期间游戏发生更新，未写入游戏")
+        ensure_no_target_downloads(self.jp, entries)
+        if previous_version:
+            self.check_old_version(old, planned_originals)
+            self.archive(old)
         self.journal(r)
         try:
             self.commit_files(r, sources, "patched_sha256")
@@ -304,13 +426,18 @@ class NativeInstallation:
             raise ValueError(f"安装中止。还原结果 {restored['action']}，原版备份已保留。原因：{exc}") from exc
         r.update(phase="installed", previous={})
         self.journal(r)
-        return {"action": "applied" if changes else "already_applied", "files": changes, "entries": len(entries)}
+        return {"action": "applied" if pending else "already_applied", "files": len(pending), "entries": len(entries)}
 
 
-def apply(jp, stage, state):
+def apply(jp, stage, state, *, finish_update=False):
+    from update_workflow import ensure_install_allowed, finish_if_pending
+
     install = NativeInstallation(jp, state)
     with exclusive(install.lock):
-        return install.apply(stage)
+        ensure_install_allowed(install, finish_update)
+        result = install.apply(stage)
+        finish_if_pending(install, finish_update)
+        return result
 
 
 def restore(jp, state):

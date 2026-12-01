@@ -25,7 +25,7 @@ def summary(report, plan):
                        ("format_mismatch","未能确认格式或参数兼容"),("jp_only","仅日服有此键"),
                        ("empty_cn","国服缺译")):
         lines.append(f"| {label} | {counts.get(key, 0):,} |")
-    lines += ["", "非空保留行的日文、国服原文与 64 位行号见 [逐行清单](retained-active.jsonl)。", "",
+    lines += ["", "[打开可筛选的未对齐明细](未对齐明细.html)，或下载含非空保留行和 64 位行号的 [逐行清单](retained-active.jsonl)。", "",
               "## 界面、图片与字体", ""]
     for part in report["static_ui"]:
         for edit in part["edits"]:

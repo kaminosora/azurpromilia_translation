@@ -1,9 +1,11 @@
 """Build versioned native JP language resources locally and install them reversibly."""
 
 import argparse
+import ast
 from collections import Counter
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,7 +14,10 @@ import tempfile
 import gameplay
 import local_catalog
 import native_install
-from translate import (DEFAULTS, PROJECT, TARGET, Installation, atomic_write, closed_game,
+import update_workflow
+from coverage_details import write_details
+from version_preflight import catalog_hashes
+from translate import (DEFAULTS, PROJECT, TARGET, atomic_write, closed_game,
                        data_dir, ensure_official, exclusive, manifest_info, sha)
 from startup import _table, build_startup, find_text_asset
 from ui_assets import _dictionary, build_ui_patch
@@ -22,16 +27,13 @@ MODULES = ("full_translation.py", "gameplay.py", "gametables.py", "local_catalog
            "startup.py", "ui_assets.py", "text_format.py", "static_ui.py", "static_ui.ps1", "graphics_media.py",
            "graphics_textures.py", "graphics_reviewed.py", "graphics_prefabs.py", "graphics_atlases.py",
            "game_fonts.py", "translate.py", "extra_words.py", "reviewed_equivalents.py", "graphics_fitted_titles.py",
-           "coverage_report.py", "graphics_atlas_fit.py")
+           "coverage_report.py", "graphics_atlas_fit.py", "version_preflight.py")
 
 
 def fingerprint(regions):
     inputs = {}
     for region, root in regions.items():
-        files = set(root.glob("StreamingAssets/.res/*_package/*_package_*.hash"))
-        files.update(root.glob(".res/*_package/ManifestFiles/*_package_*.hash"))
-        files.update(root.glob("StreamingAssets/.res/*_package/*_package_*.version"))
-        data = {p.relative_to(root).as_posix(): local_catalog.digest(p) for p in sorted(files)}
+        data = catalog_hashes(root, region)
         if region == "JP":
             data["../manifest.json"] = local_catalog.digest(root.parent / "manifest.json")
             player = root.parent / "UnityPlayer.dll"
@@ -40,7 +42,10 @@ def fingerprint(regions):
         else:
             data[TARGET] = local_catalog.digest(root / TARGET)
         inputs[region] = data
-    engine = {name: local_catalog.digest(PROJECT / name) for name in MODULES}
+    engine = {name: local_catalog.digest(PROJECT / name) for name in MODULES if name != "full_translation.py"}
+    tree = ast.parse((PROJECT / "full_translation.py").read_bytes())
+    tree.body = [node for node in tree.body if not (isinstance(node, ast.FunctionDef) and node.name in ("main", "describe"))]
+    engine["full_translation.py"] = sha(ast.dump(tree).encode())
     encoded = json.dumps([engine, inputs], sort_keys=True).encode()
     return hashlib.sha256(encoded).hexdigest(), inputs
 
@@ -239,47 +244,56 @@ def describe(stage):
 
 def main(argv=None):
     cli = argparse.ArgumentParser(description="从本机资源生成、安装或还原日服游戏内简中。")
-    cli.add_argument("action", choices=["plan", "apply", "restore", "inventory", "status"])
+    cli.add_argument("action", choices=["plan", "apply", "restore", "inventory", "status", "details",
+                                       "prepare-update", "finish-update", "recover-update", "check-online", "guarded-start"])
     for region, default in DEFAULTS.items():
         cli.add_argument("--" + region.lower(), type=Path, default=default)
     cli.add_argument("--state", type=Path, default=PROJECT / "local-state")
     cli.add_argument("--cache", type=Path, default=PROJECT / "local-data")
     cli.add_argument("--stage", type=Path, help="使用已经生成的完整补丁目录")
     args = cli.parse_args(argv)
+    latest_details = args.cache.resolve() / "未对齐明细.html"
+    if args.action == "details" and not args.stage and latest_details.is_file():
+        print(f"打开上一次生成的明细：{latest_details}")
+        os.startfile(str(latest_details))
+        return
     jp = data_dir(args.jp, "JP")
+    if args.action in ("check-online", "guarded-start"):
+        from launch_preflight import run
+        run(jp, args.state, launch=args.action == "guarded-start")
+        return
     if args.action == "status":
-        install = native_install.NativeInstallation(jp, args.state)
-        saved = install.load()
-        if not saved:
-            print("当前日服安装还没有游戏内汉化的操作记录。")
-            return
-        counts = Counter()
-        for item in saved["entries"]:
-            try:
-                current = native_install.digest(native_install.local_path(jp, item["path"]))
-            except FileNotFoundError:
-                current = None
-            category = ("汉化" if current == item["patched_sha256"] else "原版" if current == item["original_sha256"]
-                        else "已移除" if current is None else "不同版本或其他修改")
-            counts[category] += 1
-            print(f"{category}  {item['path']}")
-        print("文件状态：" + json.dumps(counts, ensure_ascii=False))
+        update_workflow.show_status(jp, args.state)
+        return
+    if args.action in ("prepare-update", "recover-update"):
+        result = update_workflow.prepare_update(jp, args.state, recover=args.action == "recover-update")
+        print("更新准备结果：" + json.dumps(result, ensure_ascii=False))
+        if result["action"] == "no_backup":
+            print("没有本工具登记的补丁。可运行官方更新，整个客户端的完整性请以官方检查为准。")
+        elif result["action"] == "version_changed":
+            restored = result.get("targeted_recovery", {}).get("files", 0)
+            print(f"已按当前清单定点恢复 {restored} 个文件，剩余已知旧补丁 0 个。")
+            print("如果两服更新已完成，可直接执行「更新后替换」。如新版缺件，按提示补齐相应资源。")
+        else:
+            print("已核对并恢复本工具登记的日服原件，可运行官方更新。")
+        if result["action"] != "version_changed":
+            print("完成日服及国服游戏内资源下载，退出游戏与启动器，再执行「更新后替换」。")
         return
     if args.action == "restore":
-        result = native_install.restore(jp, args.state)
-        if result["action"] == "no_backup":
-            legacy = Installation(jp, args.state)
-            if legacy.read_receipt():
-                with exclusive(legacy.lock_directory):
-                    result = legacy.restore()
+        result = update_workflow.restore(jp, args.state)
         print("还原结果：" + json.dumps(result, ensure_ascii=False))
         if result["action"] == "version_changed":
-            print("版本已经改变，请使用日服启动器的资源修复检查仍有修改的文件。")
+            print("版本已经改变。若仍有旧补丁，请先执行「意外热更后恢复」尝试使用本地备份。")
         elif result["action"] == "restored":
             print("还原完成，已复核原版文件摘要。")
         elif result["action"] == "official":
             print("当前文件已经是记录中的原版。")
         return
+    installing = args.action in ("apply", "finish-update")
+    finish_update = args.action == "finish-update"
+    if installing:
+        closed_game()
+        update_workflow.ensure_install_allowed(native_install.NativeInstallation(jp, args.state), finish_update)
     if args.stage and args.action != "inventory":
         stage = args.stage.resolve()
     else:
@@ -292,12 +306,34 @@ def main(argv=None):
             return
         stage = cached_stage(regions, args.cache, build_allowed=False)
         if not stage:
+            install = native_install.NativeInstallation(jp, args.state)
+            receipt = install.load()
+            if receipt:
+                remaining = [r["path"] for r in install.inspect_files(receipt, backups=False)
+                             if r["status"] in ("patched", "previous_patch")]
+                if remaining:
+                    action = ("先退出游戏，运行「更新前准备」" if install.same_version(receipt) else
+                              "等日服完成热更，退出后运行「意外热更后恢复」尝试定点还原")
+                    raise ValueError(f"构建需要读取日服原件。请{action}。仍匹配旧补丁的文件：\n" + "\n".join(remaining))
             print("将从本机两服的当前版本构建补丁，游戏文件不会在构建阶段更改。", flush=True)
             stage = cached_stage(regions, args.cache)
+    if not args.stage:
+        write_details(stage)
+        write_details(stage, latest_details)
+        details = latest_details
+    else:
+        details = stage / "未对齐明细.html"
+    if args.action == "details":
+        if not details.is_file():
+            raise ValueError("指定的补丁目录缺少已生成的 HTML 明细，可直接查看其中的 retained-active.jsonl。")
+        os.startfile(str(details))
+        return
     describe(stage)
-    if args.action == "apply":
+    if details.is_file():
+        print(f"可筛选的未对齐明细：{details}")
+    if installing:
         closed_game()
-        installed = native_install.apply(jp, stage, args.state)
+        installed = native_install.apply(jp, stage, args.state, finish_update=finish_update)
         print("安装结果：" + json.dumps(installed, ensure_ascii=False))
         if installed["action"] == "applied":
             print(f"替换完成，{installed['files']} 个资源已经写入并回读校验。")

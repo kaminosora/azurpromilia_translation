@@ -1,0 +1,364 @@
+"""Build a local, searchable view of the gameplay rows retained in Japanese."""
+
+import argparse
+import base64
+from collections import Counter
+from functools import lru_cache
+import hashlib
+from html import escape
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+from urllib.parse import quote
+
+from translate import atomic_write
+
+
+FILENAME = "未对齐明细.html"
+MISMATCH = ("number_mismatch", "format_mismatch")
+REASONS = {
+    "number_mismatch": "数字或数量表述未对齐",
+    "format_mismatch": "格式或参数未对齐",
+    "regional_price": "命中地区金额规则",
+    "regional_service": "命中渠道或发行规则",
+    "jp_only": "仅日服有此键",
+    "empty_cn": "国服同键缺译",
+    "jp_not_implemented": "日服标记未实装",
+}
+
+# These are descriptive Chinese names for the resource tables. Actual screens
+# can reuse rows from several tables or use a row more than once.
+TABLE_NAMES = {
+    "abbys_buff": "深渊增益", "achievement": "成就", "buff_info": "增益效果",
+    "common_condition": "通用条件", "common_item": "通用物品", "enemy": "敌人资料",
+    "errorCode": "错误提示", "game_events": "活动", "game_events_cul_eventoption": "养成事件选项",
+    "game_events_cul_eventstep": "养成事件步骤", "game_events_cul_shop": "养成活动商店",
+    "game_events_cul_skill_tree": "养成技能树", "game_events_follow": "活动关注提示",
+    "game_events_reward": "活动奖励", "guide_pic": "图文引导", "guide_words": "操作引导",
+    "hero_clothing": "角色服装", "hero_grade": "角色升阶", "home_buff_count": "家园增益",
+    "home_technology": "家园科技", "introduction": "系统说明", "journey_task": "旅程任务",
+    "library_readings": "藏书与读物", "mail_bonus_c": "奖励邮件",
+    "mall_recharge_diamond": "商城充值档位", "mall_web": "网页商城",
+    "optionData": "选项", "optionData_unused": "未使用的选项表", "pami_letter_text": "信件正文",
+    "pc_button_hint": "键鼠按键提示", "pet": "奇波资料", "pet_skin": "奇波装扮",
+    "quickbar_item": "快捷栏物品", "skill_entry": "技能词条", "skill_level": "技能等级说明",
+    "story_convenient": "简易剧情对话", "story_text": "剧情台词", "task_step": "任务步骤",
+    "words": "通用界面与交互", "world_spawner": "世界生成对象",
+}
+
+# Manual same-name sprite comparison on the recorded hotfix pair. The normal
+# atlas passes only log candidates they attempted. Exclusions from this audit
+# are never carried forward to a different pair of client revisions.
+_AUDITED_ATLAS_EXCLUSIONS = {
+    ("EntrustTask", "tex_dungeonentrust_word_js"): "委托任务图集使用多纹理或额外对象。",
+    ("RecommendPage", "tex_recommend_vehicle_img_cl1_main_title"): "推荐页图集使用多纹理或额外对象。",
+    ("RecommendPage", "tex_shopclothing_word_title"): "推荐页图集使用多纹理或额外对象。",
+    ("Login", "tex_icon_game_name"): "登录标记，人工核对后保留原图。",
+    ("PetBox", "tex_pet_bg_card"): "奇波箱卡片背景，人工核对后保留原图。",
+    ("Scenario_Cul104001", "tex_cul104001_end_word_07"): "活动结尾素材，人工核对后保留原图。",
+}
+
+_CSS = """
+*{box-sizing:border-box}html{color-scheme:light}
+body{margin:0;background:#f5f7f8;color:#1e2930;font:16px/1.58 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1460px;margin:auto;padding:clamp(18px,4vw,55px)}
+h1{font-size:clamp(26px,4vw,42px);line-height:1.2;margin:5px 0 12px}p{margin:7px 0}
+header{margin-bottom:24px}.muted,small{color:#475a65}
+.panel{background:white;border:1px solid #c8d3d8;border-radius:9px;overflow:hidden;margin:15px 0}
+details{padding:12px 16px}summary{cursor:pointer;font-weight:650;color:#084e5c}
+.filters{display:grid;grid-template-columns:minmax(165px,1fr) minmax(270px,1.7fr) minmax(220px,2fr);gap:14px;padding:16px}
+label{display:grid;gap:4px;font-size:14px;font-weight:650}input,select,button{font:inherit}
+input,select{border:1px solid #859ba5;border-radius:4px;background:#fff;color:inherit;padding:9px;min-width:0;width:100%}
+button{border:1px solid #9db0b8;background:#f7fbfc;border-radius:4px;color:#134353;cursor:pointer;padding:5px 12px}
+button:hover:enabled{background:#e2eff3}button:disabled{opacity:.45;cursor:default}button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #358eac}
+.tablewrap{overflow:auto}table{border-collapse:collapse;width:100%;text-align:left}th{background:#eaf0f2;color:#334a54;font-weight:650}
+th,td{padding:9px 12px;vertical-align:top;border-bottom:1px solid #dce3e7}tr:last-child td{border-bottom:0}
+.rows{table-layout:fixed;min-width:740px}.rows th:first-child{width:24%}.rows td:first-child{font-size:14px}
+.original{white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4}.rows code{display:block;overflow-wrap:anywhere;color:#405763}
+.reason{display:inline-block;color:#16516a;margin:4px 0}.absent{color:#63717a}
+.summarytable{width:auto;margin-top:12px}.summarytable th,.summarytable td{padding:5px 12px}
+.summarytable td:not(:first-child){text-align:right}.summarytable button{background:transparent;padding:1px 0;border:0;text-align:left;text-decoration:underline;text-underline-offset:3px}
+.pages{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:10px 16px;background:#f6f9fa}
+.pages div{display:flex;gap:8px;align-items:center}.empty{padding:18px}.empty[hidden]{display:none}
+@media(max-width:760px){.filters{grid-template-columns:1fr}.rows{min-width:680px}main{padding:14px}}
+"""
+
+_JS = r"""
+"use strict";
+const source = JSON.parse(document.getElementById("data").textContent);
+const {rows, labels, reasons, versions} = source;
+const q = (id) => document.getElementById(id);
+const mismatch = new Set(["number_mismatch","format_mismatch"]);
+const byTable = new Map();
+for (const row of rows) {
+  if (!byTable.has(row.table)) byTable.set(row.table, {total:0, num:0, fmt:0});
+  const tally = byTable.get(row.table);
+  tally.total++;
+  if (row.reason === "number_mismatch") tally.num++;
+  if (row.reason === "format_mismatch") tally.fmt++;
+}
+const title = name => labels[name] ? labels[name] + " · " + name : name;
+const num = value => value.toLocaleString("zh-CN");
+const sorted = [...byTable.keys()].sort((a,b) => {
+  const x = byTable.get(a), y = byTable.get(b);
+  return y.num+y.fmt-x.num-x.fmt || y.total-x.total || a.localeCompare(b);
+});
+function node(tag, text, className) {
+  const e = document.createElement(tag);
+  if (text != null) e.textContent = text;
+  if (className) e.className = className;
+  return e;
+}
+function option(select, value, name) { select.add(new Option(name, value)); }
+const otherType=q("resource-type"), otherSearch=q("resource-query");
+option(otherType,"","全部资源类型");
+for (const kind of new Set(source.resources.map(r=>r.kind))) option(otherType,kind,kind);
+function showResources() {
+  const word=otherSearch.value.trim().toLowerCase(), fragment=document.createDocumentFragment();
+  let count=0;
+  for (const item of source.resources) {
+    if ((otherType.value && item.kind!==otherType.value) ||
+        (word && ![item.key,item.detail,item.kind,item.layer].some(s=>s.toLowerCase().includes(word)))) continue;
+    count++;
+    const tr=node("tr"), identity=node("td");
+    identity.append(node("strong",item.kind),node("code",item.layer));
+    tr.append(identity,node("td",item.key,"original"),node("td",item.detail,"original"));
+    fragment.append(tr);
+  }
+  q("resource-body").replaceChildren(fragment);
+  q("resource-count").textContent = "当前筛选 " + num(count) + " 项";
+}
+otherType.addEventListener("change",showResources); otherSearch.addEventListener("input",showResources); showResources();
+q("version").textContent = "热更版本　日服 " + versions.JP + "　国服 " + versions.CN;
+const totals = [...byTable.values()].reduce((v,x) => [v[0]+x.num,v[1]+x.fmt], [0,0]);
+q("intro").textContent = "数字未对齐 " + num(totals[0]) + " 行，格式未对齐 " + num(totals[1]) +
+  " 行，共涉及 " + sorted.filter(n => byTable.get(n).num+byTable.get(n).fmt).length +
+  " 张语言表。切换筛选条件可查看全部 " + num(rows.length) + " 条非空保留原文。";
+const reason = q("reason"), table = q("table"), search = q("query");
+option(reason, "mismatch", "数字和格式未对齐");
+option(reason, "all", "全部保留原因");
+const present = new Set(rows.map(row => row.reason));
+for (const key of [...new Set([...Object.keys(reasons),...present])]) {
+  if (present.has(key)) option(reason, key, reasons[key] || key);
+}
+option(table,"","全部语言表");
+for (const name of sorted) {
+  option(table,name,title(name));
+  const t = byTable.get(name), tr = node("tr");
+  const nameCell = node("td"), button = node("button", title(name));
+  button.type = "button";
+  button.addEventListener("click", () => {
+    table.value = name; reason.value = t.num+t.fmt ? "mismatch" : "all"; search.value = "";
+    filter(); q("results").scrollIntoView();
+  });
+  nameCell.append(button); tr.append(nameCell,node("td",num(t.num)),node("td",num(t.fmt)),node("td",num(t.total-t.num-t.fmt)));
+  q("summary-body").append(tr);
+}
+const limit=40;
+let matched=[], page=0;
+function filter() {
+  const word = search.value.trim().toLowerCase();
+  matched = rows.filter(r => (reason.value==="all" || (reason.value==="mismatch" ? mismatch.has(r.reason) : r.reason===reason.value))
+    && (!table.value || r.table===table.value)
+    && (!word || [r.jp,r.cn,r.id,title(r.table)].some(v=>v && v.toLowerCase().includes(word))));
+  page=0; render();
+}
+function render() {
+  const body=q("body"), fragment=document.createDocumentFragment();
+  for (const r of matched.slice(page*limit,(page+1)*limit)) {
+    const tr=node("tr"), info=node("td");
+    info.append(node("strong",labels[r.table] || r.table),node("code",r.table),node("span",reasons[r.reason] || r.reason,"reason"),node("code",r.id));
+    tr.append(info,node("td",r.jp,"original"),node("td",r.cn || (r.reason==="jp_only" ? "国服无此行号" : "国服原文为空"),r.cn ? "original" : "absent"));
+    fragment.append(tr);
+  }
+  body.replaceChildren(fragment);
+  const pages = Math.ceil(matched.length / limit);
+  q("state").textContent = "当前筛选 " + num(matched.length) + " 行" +
+    (matched.length ? "　·　第 " + (page+1) + " / " + pages + " 页" : "");
+  q("prev").disabled = page===0; q("next").disabled = page+1>=pages;
+  q("empty").hidden = matched.length>0;
+}
+reason.addEventListener("change",filter); table.addEventListener("change",filter); search.addEventListener("input",filter);
+q("prev").addEventListener("click",()=>{if(page>0){page--;render();}});
+q("next").addEventListener("click",()=>{if((page+1)*limit<matched.length){page++;render();}});
+filter();
+"""
+
+
+@lru_cache(maxsize=8)
+def _read_values(segment, kind, keys):
+    from static_ui import _STARTUP_NAME, _static_table, _unpack_segment
+    from startup import _table, find_text_asset
+    with tempfile.TemporaryDirectory() as temp:
+        _, node = _unpack_segment(segment, Path(temp))
+        raw = node.read_bytes()
+    if kind == "static":
+        rows = _static_table(raw)[-1]
+        return {key: rows[key] for key in keys if key in rows}
+    header, rows, _, _ = _table(raw, find_text_asset(raw, _STARTUP_NAME))
+    return {key: rows[key][0][header.index("jp")] for key in keys if key in rows}
+
+
+def staged_ui_values(stage, report, plan):
+    """Recover retained text only from the local plan's verified staged files."""
+    from local_catalog import CACHE, DLL_HASH, digest
+    # Rendering a copied or archived report must never fetch the native reader.
+    dll = CACHE / "AzurPromiliaJP2TC.dll"
+    if not report.get("static_ui") or not dll.is_file() or digest(dll) != DLL_HASH:
+        return {}
+    staged = (stage / "files").resolve()
+    hashes = {entry["path"]: entry["patched_sha256"] for entry in plan.get("entries", [])}
+    values = {}
+    for part in report["static_ui"]:
+        relative = part.get("relative_path", "")
+        path = (staged / relative).resolve()
+        if relative not in hashes or not path.is_relative_to(staged) or not path.is_file():
+            continue
+        try:
+            with path.open("rb") as stream:
+                # The final plan may include later image edits in the same pack.
+                checksum = hashlib.sha256()
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    checksum.update(block)
+                if checksum.hexdigest() != hashes[relative]:
+                    continue
+                length = stream.tell()
+                for edit in part["edits"]:
+                    keys = tuple(edit["stats"].get("untranslated", []))
+                    if not keys or edit["kind"] not in ("static", "startup"):
+                        continue
+                    offset, size = edit["segment"]
+                    if not (0 <= offset <= length and 0 < size <= min(length - offset, 16 * 1024 * 1024)):
+                        continue
+                    stream.seek(offset)
+                    segment = stream.read(size)
+                    if len(segment) == size:
+                        result = _read_values(segment, edit["kind"], keys)
+                        values.update({(edit["layer"], edit["kind"], key): text for key, text in result.items()})
+        except (OSError, ValueError, KeyError):
+            # Optional decoder unavailable or the cached format is unsupported.
+            # The report still has the original resource keys.
+            continue
+    return values
+
+
+def resource_rows(report, versions=None, ui_values=None):
+    """Collect recorded non-main-table decisions, merging duplicate layer entries."""
+    entries = {}
+    def add(kind, key, detail, layer=""):
+        entries.setdefault((kind, key, detail), set()).add({"active": "热更", "builtin": "内置"}.get(layer, layer))
+
+    for part in report.get("static_ui", []):
+        for edit in part["edits"]:
+            for key in edit["stats"].get("untranslated", []):
+                kind = "静态界面" if edit["kind"] == "static" else "更新提示"
+                value = (ui_values or {}).get((edit["layer"], edit["kind"], key))
+                detail = "构建记录保留此键，未逐键记录失败原因。"
+                if value is not None:
+                    detail = "日服原文　" + (value if value.strip() else "（空白）")
+                add(kind, key, detail, edit["layer"])
+    for key in report.get("startup", {}).get("untranslated", []):
+        add("启动文字", key, "未匹配可用译文。", "内置")
+    sdk = report.get("sdk", {})
+    for category, desc in (("missing_chs", "日服 SDK 简中词典缺项"), ("token_mismatch", "两种语言的格式参数不同")):
+        for key in sdk.get(category, []):
+            add("账号 SDK", key, desc, "内置")
+    for item in report.get("texture_selection", {}).get("images", []):
+        for layer, outcome in item["layers"].items():
+            if outcome["status"] == "replaced":
+                continue
+            detail = outcome.get("reason") or ("目标像素原本相同" if outcome["status"] == "identical" else outcome["status"])
+            add("地区图片", item["path"], detail, layer)
+    sprites = {}
+    for section in ("atlas_selection", "atlas_fit_selection"):
+        for atlas, layers in report.get(section, {}).get("layers", {}).items():
+            for layer, results in layers.items():
+                for sprite, result in results.items():
+                    sprites.setdefault((atlas, layer, sprite), []).append(result)
+    for (atlas, layer, sprite), outcomes in sprites.items():
+        if "replaced" not in outcomes:
+            add("图集字标", atlas + " / " + sprite, "。".join(dict.fromkeys(outcomes)), layer)
+    if versions == {"JP": "3299062", "CN": "3271113"}:
+        for (atlas, sprite), detail in _AUDITED_ATLAS_EXCLUSIONS.items():
+            if (atlas, "active", sprite) not in sprites:
+                add("图集字标", atlas + " / " + sprite, detail, "热更逐项核对")
+    for movie, result in report.get("media_selection", {}).get("skipped", {}).items():
+        desc = result["reason"] if isinstance(result, dict) else result
+        if isinstance(result, dict) and "cn_bytes" in result and "jp_bytes" in result:
+            desc += f"。国服 {result['cn_bytes']:,} 字节，日服 {result['jp_bytes']:,} 字节。"
+        add("剧情视频", movie, desc)
+    return [{"kind": kind, "key": key, "detail": detail, "layer": "、".join(sorted(layers))}
+            for (kind, key, detail), layers in entries.items()]
+
+
+def write_details(stage, output=None):
+    """Write the self-contained HTML for a validated stage and return its path."""
+    stage = Path(stage)
+    report = json.loads((stage / "report.json").read_bytes())
+    plan = json.loads((stage / "plan.json").read_bytes())
+    versions = plan["versions"]["active"]
+    destination = Path(output) if output is not None else stage / FILENAME
+    if destination.suffix.lower() != ".html":
+        raise ValueError("明细报告输出文件须使用 .html 后缀")
+    dataset = []
+    with (stage / "retained-active.jsonl").open(encoding="utf-8") as entries:
+        for line in entries:
+            row = json.loads(line)
+            if (not all(isinstance(row.get(key), str) for key in ("id", "table", "jp", "reason")) or
+                    not re.fullmatch(r"-?[0-9]+", row["id"]) or
+                    (row.get("cn") is not None and not isinstance(row["cn"], str))):
+                raise ValueError("逐行清单的文字或行号格式不正确")
+            dataset.append(row)
+    actual = Counter(r["reason"] for r in dataset)
+    for reason in MISMATCH:
+        if actual[reason] != report["active"]["counts"].get(reason, 0):
+            raise ValueError("未对齐明细的行数与生成报告不一致")
+    payload = json.dumps({"versions": versions, "labels": TABLE_NAMES, "reasons": REASONS, "rows": dataset,
+                          "resources": resource_rows(report, versions, staged_ui_values(stage, report, plan))},
+                         ensure_ascii=False, separators=(",", ":"))
+    # A JSON script element still recognizes </script> in literal JSON. Make
+    # all markup delimiters ordinary JSON escapes before embedding the data.
+    payload = payload.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+    digest = base64.b64encode(hashlib.sha256(_JS.encode()).digest()).decode("ascii")
+    def local_link(name):
+        path = (stage / name).resolve()
+        try:
+            return quote(Path(os.path.relpath(path, destination.parent.resolve())).as_posix(), safe="/.")
+        except ValueError:  # On Windows the user can export the HTML to a different drive.
+            return escape(path.as_uri(), quote=True)
+    doc = f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-{digest}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>游戏主表未对齐明细</title><style>{_CSS}</style></head><body><main>
+<header><p id="version" class="muted">热更版本　日服 {escape(str(versions['JP']))}　国服 {escape(str(versions['CN']))}</p>
+<h1>游戏主表未对齐明细</h1><p id="intro"></p>
+<p class="muted">每行对应一个资源行号，同一句话可能用于多个技能等级。表名反映数据用途，具体画面可能复用同一条文字。</p>
+<p><a href="{local_link('retained-active.jsonl')}">逐行原始清单（JSONL）</a>　<a href="{local_link('report.json')}">完整构建记录（JSON）</a></p></header>
+<details class="panel"><summary>按表查看数量</summary><div class="tablewrap">
+<table class="summarytable"><thead><tr><th>内容与原始表名</th><th>数字</th><th>格式</th><th>其他保留行</th></tr></thead><tbody id="summary-body"></tbody></table></div></details>
+<details class="panel"><summary>查看静态界面、账号、图片与视频的保留项</summary>
+<p class="muted">此处按键或资源路径定位。地区图片也包含已确认相同的素材和装饰图。图集列表列出构建中保留的字标及当前版本已有的人工核对记录。</p>
+<div class="filters"><label>资源类型<select id="resource-type"></select></label><label>查找资源<input type="search" id="resource-query" placeholder="键、图集名、路径或保留原因"></label></div>
+<p id="resource-count" role="status"></p><div class="tablewrap"><table class="rows"><thead><tr><th>资源类型 / 层</th><th>键或资源名称</th><th>构建记录</th></tr></thead><tbody id="resource-body"></tbody></table></div></details>
+<section class="panel" id="results" aria-label="逐行对照"><div class="filters">
+<label>保留原因<select id="reason"></select></label><label>语言表<select id="table"></select></label>
+<label>搜索<input id="query" type="search" placeholder="日文、中文、表名或完整行号"></label></div>
+<div class="pages"><span id="state" role="status"></span><div><button id="prev" type="button">上一页</button><button id="next" type="button">下一页</button></div></div>
+<div class="tablewrap"><table class="rows"><thead><tr><th>语言表 / 原因 / 行号</th><th>保留的日服原文</th><th>国服同键原文</th></tr></thead><tbody id="body"></tbody></table></div>
+<p id="empty" class="empty" hidden>没有符合条件的行，可更换表或搜索词。</p></section>
+<noscript>此报表需要启用 JavaScript。可用文本编辑器打开同版本补丁目录内的 retained-active.jsonl 读取原始记录。</noscript>
+</main><script type="application/json" id="data">{payload}</script><script>{_JS}</script></body></html>"""
+    encoded = doc.encode("utf-8")
+    if not destination.is_file() or destination.read_bytes() != encoded:
+        atomic_write(destination, encoded)
+    return destination
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="从已生成的补丁生成可离线筛选的日服保留原文表。")
+    parser.add_argument("stage", type=Path)
+    parser.add_argument("--out", type=Path)
+    args = parser.parse_args()
+    print(write_details(args.stage, args.out))

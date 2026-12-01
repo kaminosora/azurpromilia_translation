@@ -1,0 +1,124 @@
+"""Keep update preparation and patch installation in order across separate runs."""
+
+import json
+
+from native_install import NativeInstallation, require
+from translate import Installation, atomic_write, closed_game, exclusive
+from version_preflight import target_partials
+
+
+def pending_update(install):
+    path = install.state / "update.json"
+    if not path.exists():
+        return None
+    data = json.loads(path.read_bytes())
+    require(isinstance(data, dict) and data.get("schema") == 1 and
+            data.get("installation") == install.location and data.get("phase") in ("preparing", "ready"),
+            "本地更新准备记录异常。请先检查安装状态与备份目录。")
+    return data["phase"]
+
+
+def mark(install, phase):
+    marker = {"schema": 1, "installation": install.location, "phase": phase}
+    atomic_write(install.state / "update.json", json.dumps(marker).encode())
+
+
+def ensure_install_allowed(install, finish_update):
+    phase = pending_update(install)
+    if phase == "preparing":
+        raise ValueError("上次更新前准备未完成。请重新执行「更新前准备」，按提示完成还原或官方修复。")
+    if phase == "ready" and not finish_update:
+        raise ValueError("此安装已进入更新准备状态。完成官方更新并退出游戏和启动器后，请使用「更新后替换」。")
+
+
+def finish_if_pending(install, finish_update):
+    if finish_update:
+        (install.state / "update.json").unlink(missing_ok=True)
+
+
+def restore_recorded(install, state):
+    result = install.restore()
+    if result["action"] == "no_backup":
+        legacy = Installation(install.jp, state)
+        if legacy.read_receipt():
+            result = legacy.restore()
+    return result
+
+
+def restore(jp, state):
+    install = NativeInstallation(jp, state)
+    with exclusive(install.lock):
+        return restore_recorded(install, state)
+
+
+def prepare_update(jp, state, *, recover=False):
+    install = NativeInstallation(jp, state)
+    with exclusive(install.lock):
+        return prepare_locked(install, state, recover=recover)
+
+
+def prepare_locked(install, state, *, recover):
+    closed_game()
+    pending_update(install)
+    mark(install, "preparing")
+    receipt = install.load()
+    partials = target_partials(install.jp, receipt["entries"]) if receipt else []
+    # Paused official downloads can be resumed when all destinations already
+    # contain their recorded originals. No patch transaction is committed here.
+    if partials and all(row["status"] == "original" for row in install.inspect_files(receipt, backups=False)):
+        result = {"action": "official", "files": 0, "pending_downloads": partials}
+    else:
+        result = restore_recorded(install, state)
+    if recover and result.get("still_patched"):
+        from targeted_recovery import recover as recover_current_files
+        recovery = recover_current_files(install)
+        result = install.restore()
+        result["targeted_recovery"] = recovery
+    if result.get("still_patched"):
+        detail = result.get("targeted_recovery", {})
+        if detail:
+            print("定点恢复结果：" + json.dumps(detail, ensure_ascii=False))
+        next_step = ("其余文件请交给日服官方更新或资源修复。" if recover else
+                     "可先执行「意外热更后恢复」，尝试用已通过新版清单核验的本机备份解决。")
+        raise ValueError("以下文件仍为旧补丁。" + next_step + "完成后重新执行「更新前准备」。\n"
+                         + "\n".join(result["still_patched"]))
+    closed_game()
+    mark(install, "ready")
+    return result
+
+
+def show_status(jp, state):
+    install = NativeInstallation(jp, state)
+    with exclusive(install.lock):
+        pending = pending_update(install)
+        status = install.inspect()
+        legacy_exists = status["phase"] == "no_backup" and bool(Installation(install.jp, state).read_receipt())
+    print("更新准备状态：" + {None: "未启用", "preparing": "准备中，请重新执行更新前准备",
+                        "ready": "已进入更新期，官方更新完成并退出客户端后使用更新后替换"}[pending])
+    phase = status["phase"]
+    if phase == "no_backup":
+        print("检测到早期启动文字备份，可用一键还原。" if legacy_exists else "当前日服安装还没有游戏内汉化的操作记录。")
+        return
+    phases = {"applying": "替换中断，可按同一计划重试或执行一键还原", "installed": "已完成替换",
+              "restoring": "还原中断，请先重新执行一键还原", "restored": "已完成还原"}
+    print("最近操作：" + phases[phase])
+    print("版本清单：" + ("符合操作记录" if status["same_version"] else "已变化或不完整，旧备份不能写回"))
+    labels = {"patched": "汉化", "original": "原版", "previous_patch": "上一份汉化", "missing": "已移除",
+              "unknown": "不同版本或其他修改"}
+    for row in status["files"]:
+        print(f"{labels[row['status']]}  {row['path']}")
+        if row["backup"] != "verified":
+            print(f"  原版备份{'缺失' if row['backup'] == 'missing' else '摘要异常'}")
+    print("文件状态：" + json.dumps({labels[k]: v for k, v in status["counts"].items()}, ensure_ascii=False))
+    partials = target_partials(jp, status["files"])
+    if partials:
+        print("以下目标仍有未完成下载，请在官方客户端完成热更：\n" + "\n".join(partials))
+    elif not status["same_version"]:
+        if any(row["status"] in ("patched", "previous_patch") for row in status["files"]):
+            print("已检测到版本变化和旧补丁残留。请先执行「意外热更后恢复」以核对可用的本机备份。")
+        else:
+            print("未检测到匹配旧补丁摘要的文件。请确认两服更新已完成，再使用「更新后替换」核对新版原件。")
+    elif any(row["status"] in ("unknown", "missing") for row in status["files"]):
+        print("当前文件与已知记录不同，请先完成官方更新；若仍缺失或损坏，请使用官方资源修复。")
+    elif status["counts"].get("patched") and status["counts"].get("original"):
+        print("同一版本出现原版与补丁混合。可先用「更新前准备」将登记文件恢复为同一套原件。")
