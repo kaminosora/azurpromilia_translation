@@ -79,6 +79,8 @@ def inventory(data_dirs: dict[str, Path]) -> dict:
     Counts describe .r files physically present. Bundle identity and logical
     text keys cannot be inferred from these statistics.
     """
+    if set(data_dirs) != {"JP", "CN"}:
+        raise ValueError("资源统计需要日服和国服两个安装路径")
     regions = {}
     files = {}
     for code, data_dir in data_dirs.items():

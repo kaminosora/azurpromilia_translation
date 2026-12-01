@@ -3,6 +3,7 @@ import struct
 import unittest
 
 import static_ui
+from gameplay import record_translation
 
 
 def serialized_table(rows):
@@ -27,30 +28,51 @@ class StaticTableTest(unittest.TestCase):
         jp = serialized_table([("A", "<color=#ff0000>{0}</color>"), ("B", "消費 {0}"),
                                (key, r"jp元素\xB7一"), ("00000000", "jp候補"), ("C", "")])
         cn = serialized_table([("A", "<color=ff0000>颜色 {0}</color>"), ("B", "消耗 {1}")])
-        tw = serialized_table([("B", "道具 {0}")])
         font_chars = set()
-        result, stats = static_ui._translate_static(jp, cn, tw, font_chars)
+        result, stats = static_ui._translate_static(jp, cn, font_chars)
         self.assertEqual(list(static_ui._static_table(result)[-1].items()), [
-            ("A", "<color=#ff0000>颜色 {0}</color>"), ("B", "道具 {0}"),
+            ("A", "<color=#ff0000>颜色 {0}</color>"), ("B", "消費 {0}"),
             (key, chinese), ("00000000", "jp候補"), ("C", "")])
         self.assertEqual(stats["from_cn"], 1)
-        self.assertEqual(stats["from_tw"], 1)
         self.assertEqual(stats["from_jp_embedded"], 1)
         self.assertEqual(stats["empty_jp"], 1)
-        self.assertEqual(stats["untranslated"], ["00000000"])
-        self.assertTrue({"色", "素", "候", "道"} <= font_chars)
+        self.assertEqual(stats["untranslated"], ["B", "00000000"])
+        self.assertTrue({"色", "素", "候", "費"} <= font_chars)
 
     def test_retain_source_format_on_color_mismatch(self):
         jp = serialized_table([("A", "<color=#ff0000>表示</color>")])
         cn = serialized_table([("A", "<color=00ff00>显示</color>")])
-        result, stats = static_ui._translate_static(jp, cn, None)
+        result, stats = static_ui._translate_static(jp, cn)
         self.assertEqual(result, jp)
         self.assertEqual(stats["untranslated"], ["A"])
+
+    def test_gameplay_fallback_requires_unique_translation_exact_key_and_compatible_values(self):
+        def key(text):
+            return hashlib.md5(text.encode()).hexdigest()[:8].upper()
+
+        paired = {}
+        for original, value in (("戻る", "返回"), ("戻る", "返回"), ("戻る", None),
+                                ("移動", "移动"), ("移動", "前往"), ("移動", "移动"),
+                                ("前へ", "上一步"), ("5秒", "10秒"), ("合計 {0}", "总计"),
+                                ("価格", "价格10元"), ("開始", "开始"), ("他", "其他")):
+            record_translation(paired, original, value)
+        self.assertIsNone(paired["移動"])
+        rows = [(key("返回"), "戻る"), (key("返回") + "+2", "戻る"), (key("移动"), "移動"),
+                ("12345678", "前へ"), (key("10秒"), "5秒"), (key("总计"), "合計 {0}"),
+                (key("价格10元"), "価格"), (key("开始"), "開始"), (key("其他"), "他")]
+        jp = serialized_table(rows)
+        cn = serialized_table([(key("开始"), "开启"), (key("其他"), "格式错误 {0}")])
+        made, stats = static_ui._translate_static(jp, cn, table_translations=paired)
+        expected = dict(rows)
+        expected[key("返回")] = "返回"
+        expected[key("开始")] = "开启"
+        self.assertEqual(static_ui._static_table(made)[-1], expected)
+        self.assertEqual(stats["from_cn_gameplay"], 1)
+        self.assertEqual(stats["from_cn"], 1)
 
     def test_stale_debug_copy_and_regional_services(self):
         jp = serialized_table([("food", "果実"), ("cost", "600円"), ("service", "Yostar アカウント")])
         cn = serialized_table([("food", "水果111111111"), ("cost", "30元"), ("service", "微信账号")])
-        tw = serialized_table([("food", "水果")])
-        result, stats = static_ui._translate_static(jp, cn, tw)
-        self.assertEqual(static_ui._static_table(result)[-1], {"food": "水果", "cost": "600円", "service": "Yostar アカウント"})
-        self.assertEqual(stats["untranslated"], ["cost", "service"])
+        result, stats = static_ui._translate_static(jp, cn)
+        self.assertEqual(static_ui._static_table(result)[-1], {"food": "果実", "cost": "600円", "service": "Yostar アカウント"})
+        self.assertEqual(stats["untranslated"], ["food", "cost", "service"])

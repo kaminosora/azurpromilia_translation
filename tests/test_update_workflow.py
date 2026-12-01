@@ -1,4 +1,5 @@
 import io
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -32,7 +33,7 @@ class UpdateWorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '准备未完成'):
                 workflow.ensure_install_allowed(self.install, finish)
         self.assertEqual(workflow.prepare_update(self.jp, self.state)['action'], 'no_backup')
-        with self.assertRaisesRegex(ValueError, '更新后替换'):
+        with self.assertRaisesRegex(ValueError, '更新后仅替换'):
             workflow.ensure_install_allowed(self.install, False)
         workflow.ensure_install_allowed(self.install, True)
         workflow.finish_if_pending(self.install, False)
@@ -76,5 +77,9 @@ class UpdateWorkflowTests(unittest.TestCase):
                 launch_preflight.run(self.jp, self.state, launch=True)
             launch.assert_not_called()
             launch_preflight.run(self.jp, self.state, launch=True)
-            launch.assert_called_once_with([str(path)], cwd=path.parent)
+            launch.assert_called_once()
+            command, = launch.call_args.args
+            self.assertEqual([Path(p) for p in command], [path])
+            self.assertEqual(launch.call_args.kwargs, dict(cwd=path.parent, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True))
         self.assertEqual(workflow.pending_update(self.install), 'ready')

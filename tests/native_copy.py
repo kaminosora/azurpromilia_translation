@@ -1,4 +1,4 @@
-"""Run the actual Windows launchers on a private copy of every file in a finished plan."""
+"""Run the unified Windows entry point on a private copy of every file in a finished plan."""
 
 import argparse
 import json
@@ -9,10 +9,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
 import native_install
+import full_translation
 from translate import DEFAULTS, Installation, TARGET, atomic_write, data_dir
 
 
@@ -21,24 +25,24 @@ def check(ok, message):
         raise ValueError(message)
 
 
-def launch(name, jp, state, stage=None, *, expect_error=None):
-    args = [str(PROJECT / name), "--jp", str(jp), "--state", str(state)]
+def launch(action, jp, state, stage=None, *, expect_error=None):
+    args = [str(PROJECT / "汉化助手.cmd"), action, "--jp", str(jp), "--state", str(state)]
     if stage:
         args += ["--stage", str(stage)]
-    # Batch wrappers forward %*. Keep path boundaries through both cmd parses.
+    # The entry point forwards %*. Keep path boundaries through cmd parsing.
     for value in args:
         check(not any(ch in value for ch in '%"\r\n'), "测试路径含 cmd 不能直接转发的字符")
     command = '"' + " ".join('"' + value + '"' for value in args) + '"'
     cmd = '"' + os.environ["ComSpec"] + '" /d /v:off /s /c ' + command
     result = subprocess.run(cmd, executable=os.environ["ComSpec"], cwd=PROJECT,
-                            env={**os.environ, "AZP_NO_PAUSE": "1", "PYTHONUTF8": "1"},
+                            env={**os.environ, "PYTHONUTF8": "1"},
                             capture_output=True, encoding="utf-8", errors="replace",
                             creationflags=subprocess.CREATE_NO_WINDOW)
     if expect_error:
         check(bool(result.returncode) and expect_error in result.stderr + result.stdout,
-              f"{name} 未按预期阻止操作：{result.returncode}，{result.stderr}")
+              f"{action} 未按预期阻止操作：{result.returncode}，{result.stderr}")
     elif result.returncode:
-        raise RuntimeError(f"{name} 返回 {result.returncode}\n{result.stdout}\n{result.stderr}")
+        raise RuntimeError(f"{action} 返回 {result.returncode}\n{result.stdout}\n{result.stderr}")
     return result.stdout
 
 
@@ -72,7 +76,7 @@ def metadata_file(jp, name):
 
 def simulate_unexpected_update(jp, state, stage, entries):
     """Simulate a new launcher manifest that still references the same pack contents on this private copy."""
-    launch("一键替换.cmd", jp.parent, state, stage)
+    launch("apply", jp.parent, state, stage)
     manifest = jp.parent / "manifest.json"
     data = json.loads(manifest.read_bytes())
     data["version"] = str(data["version"]) + ".987654"
@@ -81,7 +85,7 @@ def simulate_unexpected_update(jp, state, stage, entries):
     target = jp / downloaded["path"]
     shutil.copyfile(native_install.NativeInstallation(jp, state).backup(downloaded), target)
     original_time = target.stat().st_mtime_ns
-    output = launch("意外热更后恢复.cmd", jp.parent, state)
+    output = launch("recover-update", jp.parent, state)
     result = command_result(output, "更新准备结果：")
     recovered = result["targeted_recovery"]
     check(result["action"] == "version_changed" and not result["still_patched"], "模拟意外热更后仍有旧补丁")
@@ -142,39 +146,52 @@ def exercise(stage, live, source_state, output=None, *, simulate_hotfix=False):
                 report["files"][name][checkpoint] = observed
 
         def status(field):
-            output = launch("检查安装状态.cmd", jp.parent, state)
+            output = launch("status", jp.parent, state)
             for e in entries:
                 expected = "汉化" if e[field] == e["patched_sha256"] else "原版"
                 check(f"{expected}  {e['path']}" in output.splitlines(), f"状态命令未正确识别 {e['path']}")
             return command_result(output, "文件状态：")
 
         print(f"临时安装已复制 {len(entries)} 个原件并核对清单。", flush=True)
-        preview = launch("检查汉化范围.cmd", jp.parent, state, stage)
+        preview = launch("plan", jp.parent, state, stage)
         check("预览完成" in preview, "范围检查命令未完成")
         hashes("before_sha256", "original_sha256")
         actions = report["commands"]
-        actions["apply"] = command_result(launch("一键替换.cmd", jp.parent, state, stage), "安装结果：")
+        actions["apply"] = command_result(launch("apply", jp.parent, state, stage), "安装结果：")
         check(actions["apply"]["action"] == "applied", "首次安装未写入预期资源")
         hashes("applied_sha256", "patched_sha256")
         actions["status_patched"] = status("patched_sha256")
         print("首次安装的逐文件 SHA-256 与安装状态均已核对。", flush=True)
         mtimes = {e["path"]: (jp / e["path"]).stat().st_mtime_ns for e in entries}
-        actions["reapply"] = command_result(launch("一键替换.cmd", jp.parent, state, stage), "安装结果：")
+        actions["reapply"] = command_result(launch("apply", jp.parent, state, stage), "安装结果：")
         check(actions["reapply"]["action"] == "already_applied" and actions["reapply"]["files"] == 0,
               "重复安装未识别已有的完整补丁")
         hashes("reapplied_sha256", "patched_sha256")
         check(mtimes == {n: (jp / n).stat().st_mtime_ns for n in mtimes}, "重复应用改写了已匹配的目标")
         started = time.monotonic()
-        actions["prepare_update"] = command_result(launch("更新前准备.cmd", jp.parent, state), "更新准备结果：")
+        actions["prepare_update"] = command_result(launch("prepare-update", jp.parent, state), "更新准备结果：")
         report["prepare_update_seconds"] = round(time.monotonic() - started, 2)
         check(actions["prepare_update"]["action"] == "restored", "更新前准备未恢复原件")
         hashes("prepared_update_sha256", "original_sha256")
-        launch("一键替换.cmd", jp.parent, state, stage, expect_error="更新后替换")
+        launch("apply", jp.parent, state, stage, expect_error="更新后仅替换")
         hashes("blocked_apply_sha256", "original_sha256")
-        actions["finish_update"] = command_result(launch("更新后替换.cmd", jp.parent, state, stage), "安装结果：")
+        actions["finish_update"] = command_result(launch("finish-update", jp.parent, state, stage), "安装结果：")
         check(actions["finish_update"]["action"] == "applied", "更新期结束时未恢复汉化")
         hashes("after_update_sha256", "patched_sha256")
-        actions["restore"] = command_result(launch("一键还原.cmd", jp.parent, state), "还原结果：")
+        # Run the desktop's second step on the private copy. Replace just the
+        # external launcher handoff so the test can never start the real game.
+        fake_launcher = workspace / "模拟启动器" / "AZUPRO_JP_Gamelauncher.exe"
+        fake_launcher.parent.mkdir()
+        fake_launcher.touch()
+        def on_launch(exe):
+            check(exe == fake_launcher, "启动器未使用当前选择")
+            hashes("before_play_sha256", "patched_sha256")
+        with patch("launch_preflight.open_launcher", side_effect=on_launch) as handoff, redirect_stdout(StringIO()):
+            full_translation.main(["play", "--jp", str(jp), "--state", str(state), "--stage", str(stage),
+                                   "--launcher", str(fake_launcher)])
+            handoff.assert_called_once()
+        actions["play"] = "verified_before_launcher_handoff"
+        actions["restore"] = command_result(launch("restore", jp.parent, state), "还原结果：")
         check(actions["restore"]["action"] == "restored", "还原命令没有恢复已安装的资源")
         hashes("restored_sha256", "original_sha256")
         actions["status_original"] = status("original_sha256")

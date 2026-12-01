@@ -1,0 +1,449 @@
+"""Windows desktop front end for the local translation workflow."""
+
+import ctypes
+from datetime import datetime
+import json
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from tkinter import filedialog, ttk
+
+
+BG = "#F2F5F5"
+PAPER = "#FFFFFF"
+NAVY = "#173844"
+INK = "#193A43"
+MUTED = "#536971"
+LINE = "#D4DFE0"
+TEAL = "#086B61"
+ERROR = "#9B412B"
+FAMILY = "Microsoft YaHei UI"
+
+TOOLS = (
+    ("check-online", "检查更新信息"), ("status", "检查安装状态"),
+    ("plan", "生成覆盖报告"), ("details", "查看上次未对齐明细"),
+    ("prepare-update", "仅准备官方更新"), ("finish-update", "更新后仅替换"),
+    ("apply", "直接替换资源"), ("restore", "还原日服原件"),
+    ("recover-update", "意外热更后恢复"),
+)
+NAMES = dict(TOOLS, **{"guarded-start": "还原并启动查更", "play": "替换并启动游玩"})
+PATHS = (("cn", "国服游戏目录"), ("jp", "日服游戏目录"), ("launcher", "日服官方启动器"))
+
+
+def label(parent, text, *, size=10, color=INK, background=None, bold=False, **kwargs):
+    return tk.Label(parent, text=text, bg=background or parent["bg"], fg=color,
+                    font=(FAMILY, size, "bold" if bold else "normal"), anchor="w", **kwargs)
+
+
+class TranslationWindow:
+    def __init__(self, root, backend):
+        self.root = root
+        self.backend = backend
+        self.scale = max(0.8, root.winfo_fpixels("1i") / 96)
+        self.busy = None
+        self.messages = queue.Queue()
+        self.controls = []
+        self.pages = {}
+        self.tabs = {}
+        self.settings = {key: "" for key, _ in PATHS}
+        self.page = "home"
+        self.result = {}
+        self.last_line = ""
+
+        root.title("蓝色星原 · 日服简中工具")
+        root.configure(bg=BG)
+        width = min(self.u(740), root.winfo_screenwidth() - self.u(24))
+        height = min(self.u(482), root.winfo_screenheight() - self.u(68))
+        root.geometry(f"{width}x{height}")
+        root.minsize(min(width, self.u(655)), min(height, self.u(434)))
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self.make_styles()
+        self.icon = tk.PhotoImage(master=root, width=32, height=32)
+        self.icon.put(NAVY, to=(0, 0, 32, 32))
+        for row in range(2, 31):
+            offset = abs(16 - row)
+            span = round(14 - 2.75 * offset if offset <= 4 else (14 - offset) * 0.3)
+            self.icon.put("#99DCCD", to=(16 - span, row, 17 + span, row + 1))
+        root.iconphoto(True, self.icon)
+        self.make_header()
+        self.make_nav()
+        self.content = tk.Frame(root, bg=BG)
+        self.content.pack(fill="both", expand=True)
+        self.content.rowconfigure(0, weight=1)
+        self.content.columnconfigure(0, weight=1)
+        self.make_footer()
+        for key, build in (("home", self.make_home), ("tools", self.make_tools),
+                           ("paths", self.make_paths), ("log", self.make_log)):
+            page = tk.Frame(self.content, bg=BG, padx=self.u(24), pady=self.u(14))
+            page.grid(row=0, column=0, sticky="nsew")
+            self.pages[key] = page
+            build(page)
+        self.show("home")
+        try:
+            self.settings.update(backend.load_settings())
+        except (OSError, ValueError) as exc:
+            self.append(f"无法读取已保存的目录：{exc}\n")
+        self.fill_paths(self.settings)
+        self.detect(initial=True)
+
+    def u(self, logical_pixels):
+        return max(1, round(logical_pixels * self.scale))
+
+    def make_styles(self):
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        for name, bg, fg, active, border in (
+            ("Action.TButton", TEAL, "white", "#045C53", TEAL),
+            ("Soft.TButton", "#E1EFEB", "#135B53", "#CFE7DE", "#BFD9CE"),
+            ("Plain.TButton", PAPER, INK, "#EAF3F2", LINE),
+        ):
+            style.configure(name, font=(FAMILY, 10), padding=(self.u(13), self.u(6)),
+                            background=bg, foreground=fg, bordercolor=border, lightcolor=bg,
+                            darkcolor=bg, focuscolor=fg, focusthickness=1)
+            style.map(name, background=[("disabled", "#EDF1F1"), ("active", active)],
+                      foreground=[("disabled", "#83918F")],
+                      lightcolor=[("active", active)], darkcolor=[("active", active)])
+        style.configure("Settings.TEntry", padding=(self.u(7), self.u(5)), bordercolor=LINE,
+                        fieldbackground=PAPER, foreground=INK)
+        style.configure("Activity.Horizontal.TProgressbar", troughcolor="#DCE6E4",
+                        background=TEAL, borderwidth=0, thickness=self.u(4))
+
+    def make_header(self):
+        header = tk.Frame(self.root, bg=NAVY, padx=self.u(24), pady=self.u(13))
+        header.pack(fill="x")
+        icon = tk.Canvas(header, width=self.u(42), height=self.u(42), bg=NAVY,
+                         highlightthickness=0)
+        icon.pack(side="left", padx=(0, self.u(12)))
+        points = (21, 2, 25, 16, 40, 21, 25, 25, 21, 40, 16, 25, 2, 21, 16, 16)
+        icon.create_polygon(*(self.u(n) for n in points), fill="#99DCCD", outline="")
+        icon.create_polygon(*(self.u(n) for n in (21, 11, 23, 19, 31, 21, 23, 23,
+                                                   21, 31, 19, 23, 11, 21, 19, 19)),
+                            fill=NAVY, outline="")
+        label(header, "蓝色星原", size=17, color="white", bold=True).pack(side="left")
+        tk.Frame(header, width=self.u(1), height=self.u(22), bg="#54727A").pack(
+            side="left", padx=self.u(14))
+        label(header, "日服简中工具", size=12, color="#C3DEDD").pack(side="left")
+
+    def make_nav(self):
+        nav = tk.Frame(self.root, bg=PAPER, padx=self.u(20))
+        nav.pack(fill="x")
+        for key, title in (("home", "游玩流程"), ("tools", "资源工具"),
+                           ("paths", "路径设置"), ("log", "运行记录")):
+            slot = tk.Frame(nav, bg=PAPER)
+            slot.pack(side="left")
+            button = tk.Button(slot, text=title, font=(FAMILY, 10), relief="flat", bd=0,
+                               highlightthickness=1, highlightbackground=PAPER, highlightcolor=TEAL,
+                               bg=PAPER, activebackground=PAPER, cursor="hand2",
+                               activeforeground=TEAL, padx=self.u(15), pady=self.u(8),
+                               command=lambda k=key: self.show(k))
+            button.pack(fill="x")
+            rule = tk.Frame(slot, height=self.u(3), bg=PAPER)
+            rule.pack(fill="x", padx=self.u(9))
+            self.tabs[key] = (button, rule)
+        tk.Frame(self.root, bg=LINE, height=self.u(1)).pack(fill="x")
+
+    def make_footer(self):
+        bar = tk.Frame(self.root, bg=PAPER, padx=self.u(24), pady=self.u(7))
+        bar.pack(side="bottom", fill="x")
+        tk.Frame(self.root, bg=LINE, height=self.u(1)).pack(side="bottom", fill="x")
+        self.dot = tk.Canvas(bar, width=self.u(9), height=self.u(10), highlightthickness=0, bg=PAPER)
+        self.dot.pack(side="left", padx=(0, self.u(7)))
+        self.spot = self.dot.create_oval(1, self.u(2), self.u(8), self.u(9), outline="", fill=TEAL)
+        self.footer = label(bar, "就绪", size=9, color=MUTED)
+        self.footer.pack(side="left", fill="x", expand=True)
+        self.activity = ttk.Progressbar(bar, length=self.u(55), mode="indeterminate",
+                                        style="Activity.Horizontal.TProgressbar")
+
+    def action_button(self, parent, title, handler, style="Plain.TButton"):
+        button = ttk.Button(parent, text=title, command=handler, style=style, cursor="hand2")
+        self.controls.append(button)
+        return button
+
+    def make_home(self, page):
+        label(page, "启动日服", size=16, bold=True).pack(anchor="w", pady=(0, self.u(8)))
+        cards = (
+            ("01", "让官方检查更新", "进入游戏完成资源检查或热更，随后退出日服游戏和托盘启动器。",
+             "guarded-start", "Soft.TButton"),
+            ("02", "应用简中并游玩", "国服有更新时先补齐资源。替换并核对成功后，打开日服官方启动器。",
+             "play", "Action.TButton"),
+        )
+        for num, title, description, action, style in cards:
+            card = tk.Frame(page, bg=PAPER, highlightbackground=LINE, highlightthickness=1,
+                            padx=self.u(15), pady=self.u(14))
+            card.pack(fill="both", expand=True, pady=(0, self.u(8)))
+            card.columnconfigure(1, weight=1)
+            card.rowconfigure(0, weight=1)
+            badge = label(card, num, size=12, color=TEAL, bold=True,
+                          background="#E1F0EA", padx=self.u(7), pady=self.u(3))
+            badge.grid(row=0, column=0, sticky="w", padx=(0, self.u(12)))
+            words = tk.Frame(card, bg=PAPER)
+            words.grid(row=0, column=1, sticky="ew")
+            label(words, title, size=12, bold=True).pack(anchor="w")
+            desc = label(words, description, size=10, color=MUTED, justify="left")
+            desc.pack(fill="x", pady=(self.u(4), 0))
+            words.bind("<Configure>", lambda event, text=desc: text.configure(wraplength=max(60, event.width - 2)))
+            self.action_button(card, NAMES[action], lambda a=action: self.run(a), style).grid(
+                row=0, column=2, padx=(self.u(12), 0))
+
+    def make_tools(self, page):
+        label(page, "资源工具", size=16, bold=True).pack(anchor="w", pady=(0, self.u(9)))
+        body = tk.Frame(page, bg=PAPER, highlightbackground=LINE, highlightthickness=1,
+                        padx=self.u(15), pady=self.u(5))
+        body.pack(fill="x")
+        groups = (("检查", ("check-online", "status")), ("报告", ("plan", "details")),
+                  ("替换", ("apply", "finish-update")),
+                  ("还原", ("restore", "prepare-update", "recover-update")))
+        for row, (group, actions) in enumerate(groups):
+            label(body, group, size=10, color=MUTED, bold=True).grid(
+                row=row, column=0, sticky="w", padx=(0, self.u(12)), pady=self.u(6))
+            for col, action in enumerate(actions, 1):
+                self.action_button(body, NAMES[action], lambda a=action: self.run(a)).grid(
+                    row=row, column=col, sticky="ew", padx=self.u(3), pady=self.u(6))
+        for col in range(1, 4):
+            body.columnconfigure(col, weight=1, uniform="tool")
+
+    def make_paths(self, page):
+        label(page, "客户端路径", size=16, bold=True).pack(anchor="w", pady=(0, self.u(9)))
+        body = tk.Frame(page, bg=PAPER, highlightbackground=LINE, highlightthickness=1,
+                        padx=self.u(14), pady=self.u(8))
+        body.pack(fill="x")
+        body.columnconfigure(1, weight=1)
+        self.vars = {}
+        for row, (key, title) in enumerate(PATHS):
+            label(body, title, size=10).grid(row=row, column=0, sticky="w", padx=(0, self.u(9)))
+            self.vars[key] = tk.StringVar()
+            entry = ttk.Entry(body, textvariable=self.vars[key], font=(FAMILY, 9), style="Settings.TEntry")
+            entry.grid(row=row, column=1, sticky="ew", pady=self.u(5))
+            self.controls.append(entry)
+            self.action_button(body, "浏览…", lambda k=key: self.browse(k)).grid(
+                row=row, column=2, padx=(self.u(9), 0))
+        bar = tk.Frame(page, bg=BG)
+        bar.pack(fill="x", pady=(self.u(10), 0))
+        self.action_button(bar, "保存路径", self.save_paths, "Action.TButton").pack(side="right")
+        self.action_button(bar, "自动检测", self.detect).pack(side="right", padx=self.u(8))
+        label(bar, "启动器位于日服游戏旁时可留空。", color=MUTED, size=9).pack(side="left")
+        label(page, "有多份日服时，请在官方启动器中选中这里指定的游戏目录。",
+              color=MUTED, size=9).pack(anchor="w", pady=(self.u(5), 0))
+
+    def make_log(self, page):
+        bar = tk.Frame(page, bg=BG)
+        bar.pack(fill="x", pady=(0, self.u(8)))
+        label(bar, "运行记录", size=16, bold=True).pack(side="left")
+        ttk.Button(bar, text="复制记录", style="Plain.TButton", cursor="hand2",
+                   command=self.copy_log).pack(side="right")
+        frame = tk.Frame(page, bg=PAPER, highlightbackground=LINE, highlightthickness=1)
+        frame.pack(fill="both", expand=True)
+        self.log = tk.Text(frame, bg=PAPER, fg=INK, font=(FAMILY, 9), bd=0, highlightthickness=0,
+                           selectbackground="#A3D9CE", wrap="char", state="disabled",
+                           padx=self.u(10), pady=self.u(6), width=1, height=3)
+        scrollbar = ttk.Scrollbar(frame, command=self.log.yview)
+        self.log.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.log.pack(fill="both", expand=True)
+
+    def show(self, key):
+        self.page = key
+        self.pages[key].tkraise()
+        for name, (button, rule) in self.tabs.items():
+            button.configure(fg=TEAL if key == name else MUTED)
+            rule.configure(bg=TEAL if key == name else PAPER)
+
+    def status(self, text, color=TEAL):
+        self.dot.itemconfigure(self.spot, fill=color)
+        self.footer.configure(text=text, fg=ERROR if color == ERROR else INK)
+
+    def append(self, text):
+        at_bottom = self.log.yview()[1] >= 0.999
+        self.log.configure(state="normal")
+        self.log.insert("end", text)
+        if int(self.log.index("end-1c").split(".")[0]) > 3500:
+            self.log.delete("1.0", "501.0")
+        self.log.configure(state="disabled")
+        if at_bottom:
+            self.log.see("end")
+
+    def copy_log(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.log.get("1.0", "end-1c"))
+        if not self.busy:
+            self.status("已复制运行记录。")
+
+    def form(self):
+        return {key: var.get().strip() for key, var in self.vars.items()}
+
+    def fill_paths(self, values):
+        for key, var in self.vars.items():
+            var.set(values.get(key) or "")
+
+    def browse(self, key):
+        if self.busy:
+            return
+        current = Path(self.vars[key].get())
+        parent = current if current.is_dir() else current.parent
+        options = {"parent": self.root, "initialdir": str(parent) if parent.is_dir() else None}
+        if key == "launcher":
+            chosen = filedialog.askopenfilename(title="选择日服官方启动器", filetypes=[("启动器", "*.exe")], **options)
+        else:
+            chosen = filedialog.askdirectory(title=dict(PATHS)[key], mustexist=True, **options)
+        if chosen:
+            self.vars[key].set(chosen)
+            self.status("路径已修改，点击「保存路径」后生效。")
+
+    def save_paths(self):
+        if self.busy:
+            return
+        values = self.form()
+        try:
+            saved = self.backend.save_settings(values)
+        except (OSError, ValueError) as exc:
+            self.status(str(exc), ERROR)
+            self.append(f"路径保存失败：{exc}\n")
+            return
+        self.settings = saved
+        self.fill_paths(saved)
+        self.status("已保存客户端路径。")
+
+    def begin(self, action, worker):
+        if self.busy:
+            return
+        self.busy = action
+        self.last_line = ""
+        self.result = {}
+        for control in self.controls:
+            control.state(["disabled"])
+        self.activity.pack(side="right")
+        self.activity.start(12)
+        title = NAMES.get(action, "检测客户端路径")
+        self.status(f"正在{title}…")
+        if action != "detect":
+            self.append(f"\n[{datetime.now():%H:%M:%S}]  {title}\n")
+        def task():
+            try:
+                worker()
+            except Exception as exc:
+                self.messages.put(("error", str(exc)))
+        threading.Thread(target=task, daemon=True).start()
+        self.root.after(55, self.pump)
+
+    def detect(self, initial=False):
+        current = self.form()
+        def worker():
+            detected = self.backend.detect_settings(current)
+            different = []
+            if initial:
+                for key, saved in current.items():
+                    if saved:
+                        if Path(saved) != Path(detected[key]):
+                            different.append(key)
+                        detected[key] = saved
+                if "jp" in different and not current["launcher"]:
+                    detected["launcher"] = ""
+            self.messages.put(("detected", (detected, initial, different)))
+        self.begin("detect", worker)
+
+    def run(self, action):
+        if self.busy:
+            return
+        if self.form() != self.settings:
+            self.show("paths")
+            self.status("请先保存已修改的路径。", ERROR)
+            return
+        settings = self.settings.copy()
+        def worker():
+            try:
+                cmd = self.backend.command(action, settings)
+            except (ValueError, OSError) as exc:
+                self.messages.put(("invalid", str(exc)))
+                return
+            with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True, encoding="utf-8", errors="replace", bufsize=1,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child:
+                for line in child.stdout:
+                    self.messages.put(("line", line))
+                self.messages.put(("done", child.wait()))
+        if action in ("status", "plan", "check-online"):
+            self.show("log")
+        self.begin(action, worker)
+
+    def end(self):
+        self.busy = None
+        self.activity.stop()
+        self.activity.pack_forget()
+        for control in self.controls:
+            control.state(["!disabled"])
+
+    def pump(self):
+        for _ in range(120):
+            try:
+                kind, value = self.messages.get_nowait()
+            except queue.Empty:
+                break
+            action = self.busy
+            if kind == "line":
+                self.append(value)
+                if value.strip():
+                    self.last_line = value.strip()
+                if action == "restore" and value.startswith("还原结果："):
+                    try:
+                        self.result = json.loads(value.partition("：")[2])
+                    except ValueError:
+                        pass
+                if value.startswith(("正在", "将从", "操作未完成")):
+                    self.status(value.strip()[:75])
+                continue
+            self.end()
+            if kind == "detected":
+                settings, initial, different = value
+                self.fill_paths(settings)
+                if initial:
+                    self.settings = self.form()
+                if different:
+                    self.show("paths")
+                    self.status("检测结果与已保存路径不同。已保留原选择，可点击「自动检测」重新查找。")
+                elif not settings.get("jp") or not settings.get("cn"):
+                    self.show("paths")
+                    self.status("请补全客户端路径。需要旧备份还原时只需日服。")
+                else:
+                    self.status("已识别国服和日服。" if initial else "检测完成，点击「保存路径」后生效。")
+            elif kind in ("error", "invalid"):
+                self.show("paths" if kind == "invalid" or action == "detect" else "log")
+                self.append(f"操作未完成：{value}\n")
+                self.status(value[:75], ERROR)
+            elif value != 0:
+                self.show("log")
+                self.status(f"{NAMES[action]}未完成，请查看运行记录。", ERROR)
+            elif action == "restore" and self.result.get("action") == "version_changed":
+                self.show("log")
+                self.status("版本已变化，请查看残留文件和恢复提示。", ERROR)
+            else:
+                notices = {"guarded-start": "日服启动器已打开。查更结束后退出游戏和启动器，再执行第二步。",
+                           "play": "汉化已就绪，日服启动器已打开。",
+                           "recover-update": "恢复检查已完成，处理结果见运行记录。"}
+                if action == "restore" and self.result.get("action") == "no_backup":
+                    notices["restore"] = "该安装没有本工具登记的备份。"
+                self.status(notices.get(action, self.last_line[:75] or f"{NAMES[action]}已完成。"))
+            return
+        if self.busy:
+            self.root.after(60, self.pump)
+
+    def close(self):
+        if self.busy:
+            self.status("操作仍在进行，请等完成后再关闭窗口。", ERROR)
+            return
+        self.root.destroy()
+
+
+def main():
+    import desktop_backend
+    if sys.platform == "win32":
+        ctypes.windll.user32.SetProcessDPIAware()
+    root = tk.Tk()
+    TranslationWindow(root, desktop_backend)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

@@ -88,7 +88,7 @@ class LocalVersionsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "系列"):
                 local_catalog._manifest(data, "raw_base_package", "active")
 
-    def test_snapshot_uses_package_local_versions_and_tw_fallback_scope(self):
+    def test_snapshot_uses_package_local_versions_for_both_regions(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp)
             for number, pkg in enumerate(preflight.PACKAGES, 10):
@@ -104,7 +104,10 @@ class LocalVersionsTest(unittest.TestCase):
             missing.unlink()
             with self.assertRaisesRegex(ValueError, "尚未下载完整"):
                 preflight.catalog_hashes(data, "CN")
-            self.assertTrue(all("raw_streaming" not in p for p in preflight.catalog_hashes(data, "TW")))
+            with self.assertRaisesRegex(ValueError, "尚未下载完整"):
+                preflight.catalog_hashes(data, "JP")
+            with self.assertRaisesRegex(ValueError, "未知地区"):
+                preflight.catalog_hashes(data, "TW")
 
     def test_first_active_catalog_appears_during_capture(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -81,7 +81,8 @@ $p = ConvertFrom-Json -AsHashtable $env:AZP_READER_ARGS
 """
     encoded = base64.b64encode((prefix + script).encode("utf-16le")).decode("ascii")
     proc = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encoded],
-                          capture_output=True, encoding="utf-8", errors="replace", env=env)
+                          capture_output=True, encoding="utf-8", errors="replace", env=env,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if proc.returncode:
         raise ValueError("读取或重建资源时发生错误：" + (proc.stderr.strip() or proc.stdout.strip()))
     return json.loads(proc.stdout)
@@ -138,9 +139,9 @@ if (!$index.LangTables.ContainsKey($p.locale)) { throw "Missing locale: $($p.loc
 def prepare(data_dir: Path, region: str, layer: str, out_dir: Path, *, allow_missing_table=False):
     """Extract table.bin, pool.bin and manifest.json from a verified client layer."""
     data_dir, output = Path(data_dir).resolve(), Path(out_dir).resolve()
-    locales = {"CN": "chs", "JP": "jp", "TW": "cht"}
+    locales = {"CN": "chs", "JP": "jp"}
     if region not in locales or layer not in {"active", "builtin"}:
-        raise ValueError("region 仅支持 JP/CN/TW，layer 仅支持 active/builtin")
+        raise ValueError("region 仅支持 JP/CN，layer 仅支持 active/builtin")
     if not data_dir.name.lower().endswith("_data") or output.is_relative_to(data_dir.parent):
         raise ValueError("必须提供客户端 *_Data 目录，并将导出目录放在客户端之外")
     output.mkdir(parents=True, exist_ok=True)
@@ -214,7 +215,7 @@ def encode(original: Path, plain: Path, output: Path):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description="从客户端的活动或内置资源导出可核对的语言表与字符串池。")
     cli.add_argument("--data-dir", required=True, type=Path)
-    cli.add_argument("--region", required=True, choices=["JP", "CN", "TW"])
+    cli.add_argument("--region", required=True, choices=["JP", "CN"])
     cli.add_argument("--layer", required=True, choices=["active", "builtin"])
     cli.add_argument("--out-dir", required=True, type=Path)
     cli.add_argument("--allow-missing-table", action="store_true", help="内置层缺少主表时单独导出对应字符串池")

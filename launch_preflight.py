@@ -2,19 +2,26 @@
 
 import subprocess
 
-from native_install import NativeInstallation, require
+from native_install import NativeInstallation
+from paths_config import resolve_launcher
 from translate import closed_game, exclusive
 from update_workflow import prepare_locked
 
 
-def launcher_path(jp):
-    name = "AZUPRO_JP_Gamelauncher"
-    path = jp.parent.parent / name / (name + ".exe")
-    require(path.is_file(), "未在日服游戏旁找到 Yostar 启动器。可先执行「更新前准备」，再打开平时的日服启动器。")
-    return path
+def open_launcher(exe):
+    closed_game()
+    subprocess.Popen([str(exe)], cwd=exe.parent, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
 
 
-def run(jp, state, *, launch):
+def launch_after_install(exe):
+    try:
+        open_launcher(exe)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"汉化已通过校验，打开日服启动器失败。可从平时的日服入口游玩。原因：{exc}") from exc
+
+
+def run(jp, state, *, launch, launcher=None):
     from official_update import inspect_updates, format_report
     from public_notices import update_notices
 
@@ -32,9 +39,9 @@ def run(jp, state, *, launch):
         else:
             print("日服官网近七天的公告标题未提及维护或版本更新。静默热更仍可能发生。")
     if not launch:
-        print("此检查只读。要让官方客户端在原版资源上检查更新，可使用「检查更新并启动日服」。")
+        print("此检查只读。要让官方客户端在原版资源上检查更新，可使用「还原并启动查更」。")
         return
-    exe = launcher_path(jp)
+    exe = resolve_launcher(jp, launcher)
     install = NativeInstallation(jp, state)
     with exclusive(install.lock):
         closed_game()
@@ -46,7 +53,6 @@ def run(jp, state, *, launch):
             print("此路径没有本工具的补丁记录。")
         else:
             print(f"已确认本工具登记的目标为原版，本次从本地还原 {result.get('files', 0)} 个文件。")
-        closed_game()
-        subprocess.Popen([str(exe)], cwd=exe.parent)
+        open_launcher(exe)
     print("已打开日服官方启动器。进入游戏让它完成资源检查和所需的增量下载。\n"
-          "完成后退出游戏和启动器，执行「更新后替换」，再从平时的日服入口进入中文游戏。")
+          "完成后退出游戏和托盘启动器，回到工具窗口，点击「替换并启动游玩」。")

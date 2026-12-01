@@ -175,7 +175,7 @@ def _inventory_report(catalogs, outcomes):
             "by_layer_counts": by_layer_counts, "images": rows, "atlas_paths": [JP_ROOT + path for path in atlases]}
 
 
-def build_textures(jp, cn, tw, stage_files, *, original_path=None, report=None):
+def build_textures(jp, cn, stage_files, *, original_path=None, report=None):
     """Stage standalone title/rating artwork and return one receipt per pack."""
     jp, cn, stage = (Path(p).resolve() for p in (jp, cn, stage_files))
     identity = lambda p: p

@@ -1,0 +1,102 @@
+"""Drive the Tk workflow with harmless Python subprocesses in place of a client."""
+
+import sys
+import time
+import tkinter as tk
+import unittest
+
+from desktop_ui import NAMES, TranslationWindow
+
+
+class TestBackend:
+    def __init__(self):
+        self.paths = {"cn": "CN", "jp": "JP", "launcher": ""}
+        self.commands = []
+        self.script = "print('已完成测试', flush=True)"
+
+    def load_settings(self):
+        return self.paths.copy()
+
+    def detect_settings(self, current):
+        return current.copy()
+
+    def save_settings(self, values):
+        self.paths = {key: value.upper() for key, value in values.items()}
+        return self.paths.copy()
+
+    def command(self, action, paths):
+        if not paths["jp"]:
+            raise ValueError("需要日服目录")
+        self.commands.append(action)
+        return [sys.executable, "-X", "utf8", "-u", "-c", self.script]
+
+
+class DesktopWindowTest(unittest.TestCase):
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"No Tk display: {exc}")
+        self.root.withdraw()
+        self.addCleanup(self.root.destroy)
+        self.backend = TestBackend()
+        self.app = TranslationWindow(self.root, self.backend)
+        self.wait()
+
+    def wait(self):
+        deadline = time.monotonic() + 8
+        while self.app.busy and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(0.01)
+        self.assertIsNone(self.app.busy)
+
+    def button(self, action):
+        return next(b for b in self.app.controls if b.winfo_class() == "TButton"
+                    and b.cget("text") == NAMES[action])
+
+    def test_buttons_stream_utf8_and_lock_controls_until_worker_exits(self):
+        self.backend.script = "import time; print('正在读取副本', flush=True); time.sleep(.3); print('副本已核对')"
+        self.button("guarded-start").invoke()
+        self.button("play").invoke()
+        self.app.close()
+        self.assertTrue(self.root.winfo_exists())
+        self.assertTrue(all(control.instate(["disabled"]) for control in self.app.controls))
+        self.app.show("log")
+        self.wait()
+        self.assertEqual(self.backend.commands, ["guarded-start"])
+        self.assertIn("正在读取副本", self.app.log.get("1.0", "end"))
+        self.assertIn("副本已核对", self.app.log.get("1.0", "end"))
+        self.assertTrue(all(control.instate(["!disabled"]) for control in self.app.controls))
+
+    def test_settings_and_worker_failures_are_visible(self):
+        self.app.vars["jp"].set("new")
+        self.button("play").invoke()
+        self.assertEqual(self.app.page, "paths")
+        self.assertFalse(self.backend.commands)
+        self.app.save_paths()
+        self.assertEqual(self.app.vars["jp"].get(), "NEW")
+        self.backend.script = "import sys; print('模拟校验失败', file=sys.stderr); sys.exit(1)"
+        self.button("play").invoke()
+        self.wait()
+        self.assertEqual(self.app.page, "log")
+        self.assertIn("未完成", self.app.footer.cget("text"))
+        self.assertIn("模拟校验失败", self.app.log.get("1.0", "end"))
+
+    def test_changed_version_does_not_report_successful_restore(self):
+        self.backend.script = """print('还原结果：{"action": "version_changed"}')"""
+        self.button("restore").invoke()
+        self.wait()
+        self.assertEqual(self.app.page, "log")
+        self.assertIn("版本已变化", self.app.footer.cget("text"))
+
+    def test_startup_never_silently_switches_a_saved_installation(self):
+        self.backend.detect_settings = lambda paths: dict(paths, jp="OTHER", launcher="OTHER_LAUNCHER")
+        self.app.detect(initial=True)
+        self.wait()
+        self.assertEqual(self.app.page, "paths")
+        self.assertEqual(self.app.form()["jp"], "JP")
+        self.assertEqual(self.app.form()["launcher"], "")
+        self.app.detect()
+        self.wait()
+        self.assertEqual(self.app.form()["jp"], "OTHER")
+        self.assertEqual(self.app.settings["jp"], "JP")

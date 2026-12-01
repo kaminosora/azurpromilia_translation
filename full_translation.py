@@ -79,6 +79,7 @@ def build_stage(regions, destination, temp, inputs):
     versions = {}
     entries = []
     report = {}
+    table_translations = {}
     for layer in ("active", "builtin"):
         layer_dir = temp / layer
         print(f"正在核对{('热更' if layer == 'active' else '内置')}层原版语言资源…", flush=True)
@@ -93,7 +94,8 @@ def build_stage(regions, destination, temp, inputs):
             continue
         result = layer_dir / "translated"
         retained = destination / f"retained-{layer}.jsonl"
-        report[layer] = gameplay.build(layer_dir / "JP", layer_dir / "CN", result, retained)
+        report[layer] = gameplay.build(layer_dir / "JP", layer_dir / "CN", result, retained,
+                                       table_translations=table_translations)
         report[layer]["retained_rows_file"] = retained.name
         for kind in ("table", "pool"):
             original = jp_meta[kind]
@@ -124,12 +126,13 @@ def build_stage(regions, destination, temp, inputs):
     report["prefab_selection"] = {}
     report["atlas_selection"] = {}
     report["atlas_fit_selection"] = {}
-    producers = (("static_ui", lambda: build_static_ui(jp, cn, regions.get("TW"), files, font_chars=font_chars)),
-                 ("textures", lambda: build_textures(jp, cn, regions.get("TW"), files, report=report["texture_selection"])),
+    producers = (("static_ui", lambda: build_static_ui(jp, cn, files, font_chars=font_chars,
+                                                      table_translations=table_translations)),
+                 ("textures", lambda: build_textures(jp, cn, files, report=report["texture_selection"])),
                  ("prefabs", lambda: build_prefabs(jp, cn, files, report["prefab_selection"])),
-                 ("atlases", lambda: build_atlases(jp, cn, regions.get("TW"), files, report=report["atlas_selection"],
+                 ("atlases", lambda: build_atlases(jp, cn, files, report=report["atlas_selection"],
                                                    atlas_paths=report["texture_selection"]["atlas_paths"])),
-                 ("atlas_fit", lambda: build_atlas_fit(jp, cn, regions.get("TW"), files, previous=report["atlases"],
+                 ("atlas_fit", lambda: build_atlas_fit(jp, cn, files, previous=report["atlases"],
                                                        report=report["atlas_fit_selection"])),
                  ("fonts", lambda: build_fonts(jp, cn, temp, files, font_chars)),
                  ("media", lambda: build_story_videos(jp, cn, temp, files, report=report["media_selection"])))
@@ -159,7 +162,8 @@ def build_stage(regions, destination, temp, inputs):
                    for key, status in labels.items() if status == "replaced"}
     report["unique_atlas_labels"] = len(atlas_labels)
     validate_files(destination, jp, entries)
-    plan = {"schema": 1, "manifests": manifests, "versions": versions, "entries": entries}
+    plan = {"schema": 1, "source_regions": ["CN", "JP"], "manifests": manifests,
+            "versions": versions, "entries": entries}
     for name, obj in (("report.json", report), ("plan.json", plan)):
         (destination / name).write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
     from coverage_report import summary
@@ -245,12 +249,13 @@ def describe(stage):
 def main(argv=None):
     cli = argparse.ArgumentParser(description="从本机资源生成、安装或还原日服游戏内简中。")
     cli.add_argument("action", choices=["plan", "apply", "restore", "inventory", "status", "details",
-                                       "prepare-update", "finish-update", "recover-update", "check-online", "guarded-start"])
+                                       "prepare-update", "finish-update", "recover-update", "check-online", "guarded-start", "play"])
     for region, default in DEFAULTS.items():
         cli.add_argument("--" + region.lower(), type=Path, default=default)
     cli.add_argument("--state", type=Path, default=PROJECT / "local-state")
     cli.add_argument("--cache", type=Path, default=PROJECT / "local-data")
     cli.add_argument("--stage", type=Path, help="使用已经生成的完整补丁目录")
+    cli.add_argument("--launcher", type=Path, help="日服官方启动器路径（查更启动和汉化游玩使用）")
     args = cli.parse_args(argv)
     latest_details = args.cache.resolve() / "未对齐明细.html"
     if args.action == "details" and not args.stage and latest_details.is_file():
@@ -260,7 +265,7 @@ def main(argv=None):
     jp = data_dir(args.jp, "JP")
     if args.action in ("check-online", "guarded-start"):
         from launch_preflight import run
-        run(jp, args.state, launch=args.action == "guarded-start")
+        run(jp, args.state, launch=args.action == "guarded-start", launcher=args.launcher)
         return
     if args.action == "status":
         update_workflow.show_status(jp, args.state)
@@ -273,24 +278,32 @@ def main(argv=None):
         elif result["action"] == "version_changed":
             restored = result.get("targeted_recovery", {}).get("files", 0)
             print(f"已按当前清单定点恢复 {restored} 个文件，剩余已知旧补丁 0 个。")
-            print("如果两服更新已完成，可直接执行「更新后替换」。如新版缺件，按提示补齐相应资源。")
+            print("如果两服更新已完成，可直接执行「替换并启动游玩」或「更新后仅替换」。如新版缺件，按提示补齐相应资源。")
         else:
             print("已核对并恢复本工具登记的日服原件，可运行官方更新。")
         if result["action"] != "version_changed":
-            print("完成日服及国服游戏内资源下载，退出游戏与启动器，再执行「更新后替换」。")
+            print("完成日服及国服游戏内资源下载，退出游戏与启动器，再执行「替换并启动游玩」或「更新后仅替换」。")
         return
     if args.action == "restore":
         result = update_workflow.restore(jp, args.state)
         print("还原结果：" + json.dumps(result, ensure_ascii=False))
         if result["action"] == "version_changed":
-            print("版本已经改变。若仍有旧补丁，请先执行「意外热更后恢复」尝试使用本地备份。")
+            if result.get("still_patched"):
+                raise ValueError("清单已更新，仍有旧补丁。请使用「意外热更后恢复」按新清单核对本机备份。")
+            print("清单已更新，当前已无可识别的旧补丁残留。")
         elif result["action"] == "restored":
             print("还原完成，已复核原版文件摘要。")
         elif result["action"] == "official":
             print("当前文件已经是记录中的原版。")
         return
-    installing = args.action in ("apply", "finish-update")
-    finish_update = args.action == "finish-update"
+    installing = args.action in ("apply", "finish-update", "play")
+    finish_update = args.action in ("finish-update", "play")
+    after_install = None
+    if args.action == "play":
+        from launch_preflight import launch_after_install
+        from paths_config import resolve_launcher
+        exe = resolve_launcher(jp, args.launcher)
+        after_install = lambda: launch_after_install(exe)
     if installing:
         closed_game()
         update_workflow.ensure_install_allowed(native_install.NativeInstallation(jp, args.state), finish_update)
@@ -298,8 +311,6 @@ def main(argv=None):
         stage = args.stage.resolve()
     else:
         regions = {"JP": jp, "CN": data_dir(args.cn, "CN")}
-        if args.tw.exists():
-            regions["TW"] = data_dir(args.tw, "TW")
         if args.action == "inventory":
             from inventory import inventory
             print(json.dumps(inventory(regions), ensure_ascii=False, indent=2))
@@ -312,7 +323,7 @@ def main(argv=None):
                 remaining = [r["path"] for r in install.inspect_files(receipt, backups=False)
                              if r["status"] in ("patched", "previous_patch")]
                 if remaining:
-                    action = ("先退出游戏，运行「更新前准备」" if install.same_version(receipt) else
+                    action = ("先退出游戏，运行「仅准备官方更新」" if install.same_version(receipt) else
                               "等日服完成热更，退出后运行「意外热更后恢复」尝试定点还原")
                     raise ValueError(f"构建需要读取日服原件。请{action}。仍匹配旧补丁的文件：\n" + "\n".join(remaining))
             print("将从本机两服的当前版本构建补丁，游戏文件不会在构建阶段更改。", flush=True)
@@ -333,12 +344,14 @@ def main(argv=None):
         print(f"可筛选的未对齐明细：{details}")
     if installing:
         closed_game()
-        installed = native_install.apply(jp, stage, args.state, finish_update=finish_update)
+        installed = native_install.apply(jp, stage, args.state, finish_update=finish_update, after_install=after_install)
         print("安装结果：" + json.dumps(installed, ensure_ascii=False))
         if installed["action"] == "applied":
             print(f"替换完成，{installed['files']} 个资源已经写入并回读校验。")
         elif installed["action"] == "already_applied":
             print("所有目标文件已是本次生成的汉化版本。")
+        if args.action == "play":
+            print("已打开日服官方启动器，可进入游戏。")
     else:
         print("预览完成，未写入游戏。")
 

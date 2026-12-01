@@ -224,7 +224,13 @@ def rebuild_pool(old, additions):
     return out
 
 
-def build(jp_dir, cn_dir, output, retained_path=None):
+def record_translation(pairs, original, translated):
+    if original and translated and pairs.setdefault(original, translated) != translated:
+        # Multiple official translations of the same JP text make its UI context ambiguous.
+        pairs[original] = None
+
+
+def build(jp_dir, cn_dir, output, retained_path=None, *, table_translations=None):
     """Build two plain layer files. The caller wraps them in the native codec."""
     output.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
@@ -248,6 +254,8 @@ def build(jp_dir, cn_dir, output, retained_path=None):
                 donor = by_id.get(row_id)
                 original = jp_text(key)
                 value = cn_text(donor) if donor is not None else None
+                if table_translations is not None:
+                    record_translation(table_translations, original, value)
                 decision = decide(original, value, name in STORY) if donor is not None else "jp_only"
                 if decision in ("format_mismatch", "number_mismatch"):
                     projected = comparison_pair(name, original, value, decision)

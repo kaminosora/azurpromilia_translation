@@ -344,6 +344,8 @@ class NativeInstallation:
         require(not stage.is_relative_to(self.jp.parent), "补丁暂存目录须位于游戏目录之外")
         plan = json.loads(local_path(stage, "plan.json").read_bytes())
         entries = checked_entries(plan)
+        require(plan.get("source_regions") == ["CN", "JP"],
+                "此补丁未登记国服和日服双端来源，请使用当前工具重新生成，再执行替换。")
         declared = checked_manifests(plan.get("manifests", {}))
         require(declared, "暂存计划缺少客户端版本清单")
         planned_originals = {e["path"]: e["original_sha256"] for e in entries}
@@ -358,7 +360,7 @@ class NativeInstallation:
         if previous_version:
             self.check_old_version(old, planned_originals)
         elif old and old["phase"] != "restored":
-            require(old["phase"] != "restoring", "上次还原尚未完成，请先重新执行一键还原，再安装补丁")
+            require(old["phase"] != "restoring", "上次还原尚未完成，请先重新执行「还原日服原件」，再安装补丁")
             old_entries = {item["path"]: item for item in old["entries"]}
             if old["phase"] == "applying":
                 # Receipts from earlier versions do not yet name the plan. Their
@@ -368,7 +370,7 @@ class NativeInstallation:
                     all(old_entries.get(e["path"]) == e for e in entries) and
                     all(k in planned_originals or v["original_sha256"] == v["patched_sha256"]
                         for k, v in old_entries.items()))
-                require(matching, "上次安装尚未完成，请重试原安装计划或先执行一键还原，再切换补丁")
+                require(matching, "上次安装尚未完成，请重试原安装计划或先执行「还原日服原件」，再切换补丁")
             previous.update(old["previous"])
         sources = {}
         # Return files dropped by a new plan to their original state as part of the same transaction.
@@ -429,7 +431,7 @@ class NativeInstallation:
         return {"action": "applied" if pending else "already_applied", "files": len(pending), "entries": len(entries)}
 
 
-def apply(jp, stage, state, *, finish_update=False):
+def apply(jp, stage, state, *, finish_update=False, after_install=None):
     from update_workflow import ensure_install_allowed, finish_if_pending
 
     install = NativeInstallation(jp, state)
@@ -437,6 +439,8 @@ def apply(jp, stage, state, *, finish_update=False):
         ensure_install_allowed(install, finish_update)
         result = install.apply(stage)
         finish_if_pending(install, finish_update)
+        if after_install is not None:
+            after_install()
         return result
 
 

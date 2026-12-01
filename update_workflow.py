@@ -26,9 +26,9 @@ def mark(install, phase):
 def ensure_install_allowed(install, finish_update):
     phase = pending_update(install)
     if phase == "preparing":
-        raise ValueError("上次更新前准备未完成。请重新执行「更新前准备」，按提示完成还原或官方修复。")
+        raise ValueError("上次更新前准备未完成。请重新执行「仅准备官方更新」，按提示完成还原或官方修复。")
     if phase == "ready" and not finish_update:
-        raise ValueError("此安装已进入更新准备状态。完成官方更新并退出游戏和启动器后，请使用「更新后替换」。")
+        raise ValueError("此安装已进入更新准备状态。完成官方更新并退出游戏和启动器后，请使用「替换并启动游玩」或「更新后仅替换」。")
 
 
 def finish_if_pending(install, finish_update):
@@ -80,7 +80,7 @@ def prepare_locked(install, state, *, recover):
             print("定点恢复结果：" + json.dumps(detail, ensure_ascii=False))
         next_step = ("其余文件请交给日服官方更新或资源修复。" if recover else
                      "可先执行「意外热更后恢复」，尝试用已通过新版清单核验的本机备份解决。")
-        raise ValueError("以下文件仍为旧补丁。" + next_step + "完成后重新执行「更新前准备」。\n"
+        raise ValueError("以下文件仍为旧补丁。" + next_step + "完成后重新执行「仅准备官方更新」。\n"
                          + "\n".join(result["still_patched"]))
     closed_game()
     mark(install, "ready")
@@ -93,14 +93,14 @@ def show_status(jp, state):
         pending = pending_update(install)
         status = install.inspect()
         legacy_exists = status["phase"] == "no_backup" and bool(Installation(install.jp, state).read_receipt())
-    print("更新准备状态：" + {None: "未启用", "preparing": "准备中，请重新执行更新前准备",
-                        "ready": "已进入更新期，官方更新完成并退出客户端后使用更新后替换"}[pending])
+    print("更新准备状态：" + {None: "未启用", "preparing": "准备中，请重新执行「仅准备官方更新」",
+                        "ready": "已进入更新期，官方更新完成并退出客户端后使用「替换并启动游玩」"}[pending])
     phase = status["phase"]
     if phase == "no_backup":
-        print("检测到早期启动文字备份，可用一键还原。" if legacy_exists else "当前日服安装还没有游戏内汉化的操作记录。")
+        print("检测到早期启动文字备份，可用「还原日服原件」。" if legacy_exists else "当前日服安装还没有游戏内汉化的操作记录。")
         return
-    phases = {"applying": "替换中断，可按同一计划重试或执行一键还原", "installed": "已完成替换",
-              "restoring": "还原中断，请先重新执行一键还原", "restored": "已完成还原"}
+    phases = {"applying": "替换中断，可按同一计划重试或执行「还原日服原件」", "installed": "已完成替换",
+              "restoring": "还原中断，请先重新执行「还原日服原件」", "restored": "已完成还原"}
     print("最近操作：" + phases[phase])
     print("版本清单：" + ("符合操作记录" if status["same_version"] else "已变化或不完整，旧备份不能写回"))
     labels = {"patched": "汉化", "original": "原版", "previous_patch": "上一份汉化", "missing": "已移除",
@@ -117,8 +117,8 @@ def show_status(jp, state):
         if any(row["status"] in ("patched", "previous_patch") for row in status["files"]):
             print("已检测到版本变化和旧补丁残留。请先执行「意外热更后恢复」以核对可用的本机备份。")
         else:
-            print("未检测到匹配旧补丁摘要的文件。请确认两服更新已完成，再使用「更新后替换」核对新版原件。")
+            print("未检测到匹配旧补丁摘要的文件。请确认两服更新已完成，再使用「替换并启动游玩」或「更新后仅替换」核对新版原件。")
     elif any(row["status"] in ("unknown", "missing") for row in status["files"]):
         print("当前文件与已知记录不同，请先完成官方更新；若仍缺失或损坏，请使用官方资源修复。")
     elif status["counts"].get("patched") and status["counts"].get("original"):
-        print("同一版本出现原版与补丁混合。可先用「更新前准备」将登记文件恢复为同一套原件。")
+        print("同一版本出现原版与补丁混合。可先用「仅准备官方更新」将登记文件恢复为同一套原件。")

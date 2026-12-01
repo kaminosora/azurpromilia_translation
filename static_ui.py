@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import ctypes
 import hashlib
 import lzma
-import os
 import re
 import shutil
 import struct
@@ -15,7 +13,7 @@ import zlib
 from pathlib import Path
 
 from local_catalog import _manifest, reader_command
-from gameplay import CURRENCY, SERVICE_PATTERNS, compatible_numbers
+from gameplay import CURRENCY, SERVICE_PATTERNS, classify, compatible_numbers
 from startup import _table, build_startup, find_text_asset, serialized_objects
 from text_format import signature
 
@@ -102,17 +100,6 @@ def _static_table(data):
     return matches[0]
 
 
-def _simplify(value):
-    if os.name != "nt":
-        return value
-    convert = ctypes.windll.kernel32.LCMapStringEx
-    size = convert("zh-CN", 0x02000000, value, -1, None, 0, None, None, 0)
-    if size <= 0:
-        return value
-    output = ctypes.create_unicode_buffer(size)
-    return output.value if convert("zh-CN", 0x02000000, value, -1, output, size, None, None, 0) else value
-
-
 def _embedded_source(key, original):
     if not original.startswith("jp") or not re.fullmatch(r"[0-9A-F]{8}", key):
         return None
@@ -167,28 +154,29 @@ def _safe_source(original, candidate):
     return True
 
 
-def _translate_static(jp, cn, tw, font_chars=None):
+def _translate_static(jp, cn, font_chars=None, *, table_translations=None):
     base, record, start, size, first, rows = _static_table(jp)
     chinese = _static_table(cn)[-1]
-    traditional = _static_table(tw)[-1] if tw is not None else {}
-    stats = {"rows": len(rows), "from_cn": 0, "from_jp_embedded": 0, "from_tw": 0, "from_tw_simplified": 0,
+    stats = {"rows": len(rows), "from_cn": 0, "from_jp_embedded": 0, "from_cn_gameplay": 0,
              "changed": 0, "empty_jp": 0, "untranslated": []}
     translations = {}
     data = bytearray(jp[start:first])
     for key, original in rows.items():
         value = original
         expected = signature(original)
+        # A missing UI key can sometimes be verified independently against an
+        # unambiguous official same-row translation and the UI's own text hash.
+        paired = table_translations.get(original) if table_translations and key not in chinese else None
+        if paired and (hashlib.md5(paired.encode("utf-8")).hexdigest()[:8].upper() != key or
+                       classify(original, paired) not in ("translated", "identical")):
+            paired = None
         for source, candidate in (("from_cn", chinese.get(key)), ("from_jp_embedded", _embedded_source(key, original)),
-                                  ("from_tw", traditional.get(key))):
+                                  ("from_cn_gameplay", paired)):
             if candidate is None or (not candidate.strip() and original.strip()):
                 continue
             candidate = _keep_color_syntax(candidate, original)
             if signature(candidate) != expected or not _safe_source(original, candidate):
                 continue
-            if source == "from_tw":
-                simplified = _simplify(candidate)
-                if simplified != candidate and signature(simplified) == expected:
-                    source, candidate = "from_tw_simplified", simplified
             value = candidate
             stats[source] += 1
             break
@@ -294,15 +282,12 @@ def _repack(directory, nodes, budget):
     return result
 
 
-def build_static_ui(jp: Path, cn: Path, tw: Path | None, stage_files: Path, *, original_path=None, font_chars=None):
+def build_static_ui(jp: Path, cn: Path, stage_files: Path, *, original_path=None, font_chars=None, table_translations=None):
     """Write verified full packs below stage_files and return per-pack receipts."""
     jp, cn, stage = Path(jp).resolve(), Path(cn).resolve(), Path(stage_files).resolve()
-    tw = Path(tw).resolve() if tw else None
     src_path = original_path or (lambda p: p)
     identity = lambda p: p
     regions = {"JP": (jp, "jp", src_path), "CN": (cn, "chs", identity)}
-    if tw and tw.is_dir():
-        regions["TW"] = (tw, "cht", identity)
     if any(stage.is_relative_to(data.parent) for data, _, _ in regions.values()):
         raise ValueError("生成目录必须位于客户端安装目录外")
     stage.mkdir(parents=True, exist_ok=True)
@@ -332,24 +317,20 @@ def build_static_ui(jp: Path, cn: Path, tw: Path | None, stage_files: Path, *, o
                         raise ValueError("客户端清单中的目标资源段发生重叠")
                 workdir = root / f"JP-{layer}-{kind}"
                 nodes, jp_node = _unpack(target, workdir, src_path)
-                source_nodes = {}
-                for region in ("CN", "TW"):
-                    item = discovered.get((region, layer), {}).get(kind) or discovered.get((region, "builtin"), {}).get(kind)
-                    if not item or (region == "TW" and kind == "startup"):
-                        continue
-                    _, node = _unpack(item, root / f"{region}-{layer}-{kind}", identity)
-                    source_nodes[region] = node.read_bytes()
-                if "CN" not in source_nodes:
+                item = discovered["CN", layer].get(kind) or discovered["CN", "builtin"].get(kind)
+                if not item:
                     raise ValueError(f"国服 {layer} 缺少 {kind} 对应的文字资源")
+                _, cn_node = _unpack(item, root / f"CN-{layer}-{kind}", identity)
                 if kind == "startup":
-                    translated, stats = build_startup(jp_node.read_bytes(), source_nodes["CN"], _STARTUP_NAME)
+                    translated, stats = build_startup(jp_node.read_bytes(), cn_node.read_bytes(), _STARTUP_NAME)
                     if font_chars is not None:
                         columns, entries, _, _ = _table(translated, find_text_asset(translated, _STARTUP_NAME))
                         column = columns.index("jp")
                         for row, _ in entries.values():
                             font_chars.update(row[column])
                 else:
-                    translated, stats = _translate_static(jp_node.read_bytes(), source_nodes["CN"], source_nodes.get("TW"), font_chars)
+                    translated, stats = _translate_static(jp_node.read_bytes(), cn_node.read_bytes(), font_chars,
+                                                          table_translations=table_translations)
                 jp_node.write_bytes(translated)
                 replacement = _repack(workdir, nodes, target["slot"])
                 pack = _checked(baseline, target["size"], target["crc"])

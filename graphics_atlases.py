@@ -238,7 +238,7 @@ def _transfer(jp, cn, name, original, donor):
     raise ValueError("原图集缺少能对齐该精灵且不影响其他精灵的空隙")
 
 
-def build_atlases(jp, cn, tw, stage_files, *, original_path=None, report=None, atlas_paths=()):
+def build_atlases(jp, cn, stage_files, *, original_path=None, report=None, atlas_paths=()):
     jp, cn, stage = (Path(p).resolve() for p in (jp, cn, stage_files))
     _require(not stage.is_relative_to(jp.parent) and not stage.is_relative_to(cn.parent),
              "图集生成目录必须位于游戏安装目录外")

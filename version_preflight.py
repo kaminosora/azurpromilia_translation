@@ -125,11 +125,9 @@ def selected_manifest(data_dir, package, layer):
 def catalog_hashes(data_dir, region="JP"):
     """Snapshot consumed catalogs relative to *_Data as a JSON-ready path/SHA-256 map."""
     data_dir = Path(data_dir)
-    if region not in {"JP", "CN", "TW"}:
+    if region not in {"JP", "CN"}:
         raise ValueError(f"未知地区：{region}")
-    # The optional TW fallback only reads static UI and its string pool.
-    packages = [pkg for pkg in PACKAGES if region != "TW" or pkg != "raw_streaming_package"]
-    layers = [(pkg, layer) for pkg in packages for layer in ("builtin", "active")]
+    layers = [(pkg, layer) for pkg in PACKAGES for layer in ("builtin", "active")]
     chosen = {(pkg, layer): _selection(data_dir, pkg, layer) for pkg, layer in layers}
     hashes, stamps = {}, {}
     for (pkg, _), paths in chosen.items():

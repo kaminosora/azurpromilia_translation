@@ -10,7 +10,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from startup import build_startup
+from startup import build_startup, find_text_asset
 from ui_assets import build_ui_patch
 
 
@@ -18,10 +18,9 @@ PROJECT = Path(__file__).resolve().parent
 DEFAULTS = {
     "JP": Path("D:/Program Files/YostarGames/AZUPRO_JP"),
     "CN": Path("D:/Program Files/AzurPromilia/AzurPromilia_Game"),
-    "TW": Path("D:/Program Files/AzurPromilia_TC/AzurPromilia_TC_game"),
 }
-DATA_NAMES = {"JP": "AzurPromiliaJP_Data", "CN": "AzurPromilia_Data", "TW": "AzurPromilia_Data"}
-GAME_NAMES = {"JP": "AZUPRO_JP", "CN": "AzurPromilia_Game", "TW": "AzurPromilia_TC_game"}
+DATA_NAMES = {"JP": "AzurPromiliaJP_Data", "CN": "AzurPromilia_Data"}
+GAME_NAMES = {"JP": "AZUPRO_JP", "CN": "AzurPromilia_Game"}
 TARGET = "resources.assets"
 MASK64 = (1 << 64) - 1
 
@@ -32,6 +31,12 @@ def data_dir(folder, region):
     candidates = (folder, folder / expected, folder / GAME_NAMES[region] / expected)
     for candidate in candidates:
         if candidate.name.lower() == expected.lower() and (candidate / TARGET).is_file():
+            if region == "CN":
+                raw = (candidate / TARGET).read_bytes()
+                config = find_text_asset(raw, "appConfig")
+                settings = json.loads(raw[config.payload_at:config.payload_at + config.length])
+                if not isinstance(settings, dict) or settings.get("region") != "chs":
+                    raise ValueError(f"资源内标记与国服简中地区不符，请选择国服安装：{candidate}")
             return candidate.resolve()
     raise ValueError(f"{region} 安装路径中未找到 {expected}/{TARGET}：{folder}")
 

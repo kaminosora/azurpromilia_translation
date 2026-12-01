@@ -390,7 +390,7 @@ def _apply_labels(jp,cn,jfile,names,atomic):
     return successes,results
 
 
-def build_atlas_fit(jp,cn,tw,stage_files,*,previous=(),report=None,original_path=None):
+def build_atlas_fit(jp,cn,stage_files,*,previous=(),report=None,original_path=None):
     """Layer fitted labels on identified official or previously rebuilt atlas segments."""
     _pillow()
     jp,cn,stage=(Path(p).resolve() for p in (jp,cn,stage_files))

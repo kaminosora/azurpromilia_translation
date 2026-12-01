@@ -45,6 +45,28 @@ class NativeTransactionTests(unittest.TestCase):
     def installation(self):
         return native.NativeInstallation(self.jp, self.state)
 
+    def test_game_handoff_follows_successful_commit_and_cleared_update_marker(self):
+        from unittest.mock import Mock
+        import update_workflow
+        install = self.installation()
+        update_workflow.mark(install, 'ready')
+        target = self.jp / self.names[0]
+        target.write_bytes(b'unknown version')
+        start = Mock()
+        with self.assertRaises(ValueError):
+            native.apply(self.jp, self.stage, self.state, finish_update=True, after_install=start)
+        start.assert_not_called()
+        self.assertEqual(update_workflow.pending_update(install), 'ready')
+        target.write_bytes(self.originals[self.names[0]])
+        def failed_start():
+            self.check(self.contents)
+            self.assertEqual(install.load()['phase'], 'installed')
+            self.assertIsNone(update_workflow.pending_update(install))
+            raise OSError('launcher unavailable')
+        with self.assertRaisesRegex(OSError, 'launcher unavailable'):
+            native.apply(self.jp, self.stage, self.state, finish_update=True, after_install=failed_start)
+        self.check(self.contents)
+
     def prepare(self, revision, names):
         contents = {}
         entries = []
@@ -56,7 +78,8 @@ class NativeTransactionTests(unittest.TestCase):
             entries.append({"path": n, "original_sha256": sha(self.originals[n]), "patched_sha256": sha(contents[n])})
         manifests = {self.manifest.relative_to(self.jp).as_posix(): sha(self.manifest.read_bytes())}
         self.planfile = self.stage / "plan.json"
-        self.planfile.write_text(json.dumps({"schema": 1, "entries": entries, "manifests": manifests, "versions": {"JP": revision}}))
+        self.planfile.write_text(json.dumps({"schema": 1, "source_regions": ["CN", "JP"], "entries": entries,
+                                             "manifests": manifests, "versions": {"JP": revision}}))
         return contents
 
     def check(self, expected):
@@ -67,6 +90,17 @@ class NativeTransactionTests(unittest.TestCase):
 
     def restore(self):
         return native.restore(self.jp, self.state)
+
+    def test_legacy_stage_cannot_be_reinstalled_and_its_receipt_can_restore(self):
+        self.install()
+        plan = json.loads(self.planfile.read_bytes())
+        del plan["source_regions"]
+        self.planfile.write_text(json.dumps(plan))
+        with self.assertRaisesRegex(ValueError, "双端来源"):
+            self.install()
+        self.check(self.contents)
+        self.assertEqual(self.restore()["action"], "restored")
+        self.check(self.originals)
 
     def test_player_revision_is_checked_without_allowing_player_edits(self):
         path = self.jp.parent / "UnityPlayer.dll"
