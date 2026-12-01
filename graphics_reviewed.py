@@ -125,6 +125,13 @@ BANNER_PAIRS = {
         "2c3047684120ca00ba6f626ba6dc920e058b0664eb451757b0454d951807fcfe"),
 }
 
+# CN 3292500 revised the character artwork on 绯影入怀. The JP banner is unchanged.
+REVIEWED_BANNER_UPDATES = {
+    ("UI/Texture/MainBanner/tex_main_banner_gacha_2001.png",
+     "9f76a0b8df72ca93f02b4986c2e746dbd7558ff958464d7cb7f3be941e3796d0",
+     "b95e192cf39bee656cc5cac631852fce44b4d78d810f49f9993d037895651e06"),
+}
+
 REASONS = {
     "same": "本次核对的两服图像显示相同，无需替换",
     "font": "属于字体或字形图集，需与字体或逐字坐标配套处理",
@@ -334,4 +341,5 @@ def banner_is_current(suffix, target, donor, jp_digest, cn_digest):
     if expected is None:
         return True
     pair = (jp_digest(target), cn_digest(donor))
-    return pair == expected or pair == BUILTIN_BANNER_PAIRS.get(suffix)
+    return (pair == expected or pair == BUILTIN_BANNER_PAIRS.get(suffix)
+            or (suffix, *pair) in REVIEWED_BANNER_UPDATES)
