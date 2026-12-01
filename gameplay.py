@@ -17,11 +17,15 @@ from reviewed_equivalents import comparison_pair
 
 
 HASH_ENTRY = struct.Struct("<QI")
+MODES = ("cautious", "relaxed")
+RELAXABLE = ("number_mismatch", "format_mismatch")
+SHOP_TABLES = {"mall_recharge_diamond", "mall_web"}
 NUMBER = re.compile(r"[0-9]+(?:[.,][0-9]+)*")
 THOUSANDS = re.compile(r"[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?")
-CURRENCY = re.compile(r"\b(?:JPY|CNY|RMB|USD|HKD|TWD)\b|日[元圓圆幣币]|人民币|人民幣|"
-                      r"(?<=[0-9}零〇一二两三四五六七八九十百千万萬])\s*[円元圓圆]|"
-                      r"[¥￥€]|\$(?=[0-9])|日本円|円(?:税込|以上|以下|以内)", re.IGNORECASE)
+CURRENCY = re.compile(r"(?<![A-Za-z])(?:JPY|CNY|RMB|USD|HKD|TWD)(?![A-Za-z])|"
+                      r"日(?:[圓圆幣币]|元(?!素))|人民币|人民幣|美元|港元|欧元|歐元|"
+                      r"(?<=[0-9}零〇一二两三四五六七八九十百千万萬])\s*(?:[円圓圆]|元(?!素))|"
+                      r"[¥￥€]|\$(?=\s*[0-9])|日本円|円(?:税込|以上|以下|以内)", re.IGNORECASE)
 GAME_ARGUMENT = re.compile(r"\$\(\w+\)|\$\{[^}]+\}|\[[A-Za-z_][\w.-]*(?::[^\]\r\n]+)?\]"
                            r"|#[A-Za-z_]+\d+|%\d+")
 
@@ -40,6 +44,26 @@ SERVICES = {
     "jp_legal": r"資金決済法|特定商取引法", "cn_legal": r"审批文号|文网游备字|国新出审",
 }
 SERVICE_PATTERNS = {name: re.compile(p, re.IGNORECASE) for name, p in SERVICES.items()}
+
+# Compare the visible quantities in purchase descriptions, even when a formatter
+# supplies the value or both storefronts happen to use the same digits.
+SHOP_UNITS = {
+    alias: unit for unit, aliases in (
+        ("percent", ("%",)), ("stars", ("星虹",)), ("coins", ("コイン", "金币", "金幣")),
+        ("gems", ("ジェム", "宝石", "寶石")), ("diamonds", ("ダイヤ", "钻石", "鑽石")),
+        ("day", ("日間", "日", "天")), ("hour", ("時間", "小时", "小時")),
+        ("minute", ("分钟", "分鐘", "分間")), ("second", ("秒間", "秒")),
+        ("month", ("か月", "ヶ月", "个月", "個月", "月")),
+        ("count", ("個", "个", "件", "枚", "張", "张")), ("times", ("回", "次")),
+        ("points", ("ポイント", "点", "點", "pt")), ("multiplier", ("倍",)),
+        ("chapter", ("章",)), ("volume", ("巻", "卷")), ("number", ("号", "號")),
+    ) for alias in aliases
+}
+_SHOP_UNIT = "|".join(sorted(SHOP_UNITS, key=len, reverse=True))
+SHOP_VALUE = re.compile(
+    rf"(?P<sign>[+−-]?)\s*(?P<value>{NUMBER.pattern}|{HAN.pattern}(?=\s*(?:{_SHOP_UNIT}))"
+    rf"|\{{[^{{}}\r\n]+\}}|%(?:\d+\$)?[-+0 #]*\d*(?:\.\d+)?[diuoxXfFeEgGaAcspn])"
+    rf"\s*(?P<unit>{_SHOP_UNIT})?")
 
 
 def written_numbers(text):
@@ -110,6 +134,37 @@ def classify(jp, cn, story=False):
         if not compatible_numbers(ja, zh):
             return "number_mismatch"
     return "translated"
+
+
+def shop_values(text):
+    text = re.sub(r"</?[A-Za-z][^>\r\n]*>", "", unicodedata.normalize("NFKC", text))
+    values = []
+    for match in SHOP_VALUE.finditer(text):
+        value = match["value"]
+        if HAN.fullmatch(value):
+            value = written_numbers(value).most_common(1)[0][0]
+        elif THOUSANDS.fullmatch(value):
+            value = value.replace(",", "")
+        if re.fullmatch(r"[0-9]+\.[0-9]+", value):
+            value = value.rstrip("0").rstrip(".")
+        sign = match["sign"].replace("−", "-")
+        values.append((sign, value, SHOP_UNITS.get(match["unit"])))
+    return values
+
+
+def classify_row(table, jp, cn):
+    story = table in STORY
+    decision = classify(jp, cn, story)
+    if decision not in RELAXABLE and decision != "translated":
+        return decision
+    if table in SHOP_TABLES and (shop_values(jp) != shop_values(cn) or
+                                 sorted(GAME_ARGUMENT.findall(jp)) != sorted(GAME_ARGUMENT.findall(cn))):
+        return "protected_shop"
+    if decision in RELAXABLE:
+        projected = comparison_pair(table, jp, cn, decision)
+        if projected and classify(*projected, story) in ("translated", "identical"):
+            return "translated"
+    return decision
 
 
 class IndexedPool(StringPool):
@@ -230,23 +285,26 @@ def record_translation(pairs, original, translated):
         pairs[original] = None
 
 
-def build(jp_dir, cn_dir, output, retained_path=None, *, table_translations=None):
+def build(jp_dir, cn_dir, output, retained_path=None, *, table_translations=None,
+          mode="cautious", relaxed_path=None):
     """Build two plain layer files. The caller wraps them in the native codec."""
+    if mode not in MODES:
+        raise ValueError(f"未知替换模式：{mode}")
     output.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
         retained = stack.enter_context(retained_path.open("w", encoding="utf-8")) if retained_path else None
+        relaxed_log = stack.enter_context(relaxed_path.open("w", encoding="utf-8")) if relaxed_path else None
         table, jp_data, source, cn_data = (open_data(stack, f) for f in (
             jp_dir / "table.bin", jp_dir / "pool.bin", cn_dir / "table.bin", cn_dir / "pool.bin"))
         jp, cn = IndexedPool(jp_data), IndexedPool(cn_data)
         jt, ct = read_index(table, "jp"), read_index(source, "chs")
         jp_text = lru_cache(131072)(jp.text)
         cn_text = lru_cache(131072)(cn.text)
-        from extra_words import existing_interaction_keys
-        reviewed = existing_interaction_keys(cn) if "words" in jt else {}
-        decide = lru_cache(131072)(classify)
+        decide = lru_cache(131072)(classify_row)
         wanted = {}
         changes = []
         breakdown = {}
+        relaxed_counts = dict.fromkeys(RELAXABLE, 0)
         for name, offset in jt.items():
             by_id = {i: k for i, k, _ in row_locations(source, ct[name])} if name in ct else {}
             stats = Counter()
@@ -254,33 +312,34 @@ def build(jp_dir, cn_dir, output, retained_path=None, *, table_translations=None
                 donor = by_id.get(row_id)
                 original = jp_text(key)
                 value = cn_text(donor) if donor is not None else None
-                if table_translations is not None:
-                    record_translation(table_translations, original, value)
-                decision = decide(original, value, name in STORY) if donor is not None else "jp_only"
-                if decision in ("format_mismatch", "number_mismatch"):
-                    projected = comparison_pair(name, original, value, decision)
-                    if projected and decide(*projected, name in STORY) in ("translated", "identical"):
-                        decision = "translated"
-                if decision == "jp_only" and name == "words" and original in reviewed:
-                    donor, value = reviewed[original]
-                    interaction = decide(original, value, False)
-                    if interaction == "identical":
-                        decision = "identical"
-                    elif interaction == "translated":
-                        decision = "reviewed_interaction"
+                decision = decide(name, original, value) if donor is not None else "jp_only"
+                if table_translations is not None and original and value:
+                    if decision in ("translated", "identical", *RELAXABLE):
+                        record_translation(table_translations, original, value)
+                    else:
+                        # A protected source must not supply or disambiguate a static UI label.
+                        table_translations[original] = None
+                audit = retained
+                reason = decision
+                if mode == "relaxed" and decision in RELAXABLE:
+                    relaxed_counts[decision] += 1
+                    audit = relaxed_log
+                    decision = "translated"
+                elif decision in ("translated", "identical"):
+                    audit = None
                 stats[decision] += 1
-                if decision in ("translated", "reviewed_interaction"):
+                if decision == "translated":
                     wanted[donor] = value
                     changes.append((field, donor))
-                elif retained and original and original.strip() and decision != "identical":
-                    row = {"table": name, "id": str(row_id), "reason": decision, "jp": original, "cn": value}
-                    retained.write(json.dumps(row, ensure_ascii=False) + "\n")
+                if audit and original and original.strip():
+                    row = {"table": name, "id": str(row_id), "reason": reason, "jp": original, "cn": value}
+                    audit.write(json.dumps(row, ensure_ascii=False) + "\n")
             breakdown[name] = dict(stats)
         from shared_text import differences
         shared = Counter()
         for field, key, donor, name in differences(table, jp, source, cn):
             value = cn_text(donor)
-            decision = decide(jp_text(key), value, False)
+            decision = classify(jp_text(key), value)
             if decision == "translated":
                 wanted[donor] = value
                 changes.append((field, donor))
@@ -312,5 +371,5 @@ def build(jp_dir, cn_dir, output, retained_path=None, *, table_translations=None
     total = Counter()
     for stats in breakdown.values():
         total.update(stats)
-    return {"tables": len(jt), "rows": sum(total.values()), "counts": dict(total),
+    return {"tables": len(jt), "rows": sum(total.values()), "counts": dict(total), "relaxed_counts": relaxed_counts,
             "shared_fields_changed": dict(shared), "new_strings": len(additions), "by_table": breakdown}

@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import paths_config as paths
+import desktop_backend
 
 
 class DesktopPathsTests(unittest.TestCase):
@@ -24,7 +25,7 @@ class DesktopPathsTests(unittest.TestCase):
         self.launcher.touch()
         self.config = self.root / "tool/local-state/desktop-paths.json"
         patch.object(paths, "SETTINGS_FILE", self.config).start()
-        patch.object(paths, "REPORT_FILE", self.root / "本机报告.html").start()
+        patch.object(paths, "PROJECT", self.root / "tool").start()
         # The CN fixture stores only the real appConfig region field.
         patch("translate.find_text_asset", return_value=SimpleNamespace(payload_at=0, length=16)).start()
         self.addCleanup(patch.stopall)
@@ -45,7 +46,7 @@ class DesktopPathsTests(unittest.TestCase):
             paths.resolve_launcher(self.jp, other_exe)
 
     def test_save_load_partial_invalid_and_corrupt_configuration(self):
-        empty = dict.fromkeys(paths.FIELDS, "")
+        empty = {**dict.fromkeys(paths.FIELDS, ""), "mode": "cautious"}
         self.assertEqual(paths.load_settings(), empty)
         saved = paths.save_settings({"cn": str(self.cn.parent), "jp": "", "launcher": ""})
         self.assertEqual(saved, {**empty, "cn": str(self.cn)})
@@ -57,6 +58,26 @@ class DesktopPathsTests(unittest.TestCase):
         self.assertEqual(paths.load_settings(), empty)
         self.config.write_text(json.dumps({"schema": 77, "jp": "stale"}), encoding="utf-8")
         self.assertEqual(paths.load_settings(), empty)
+
+    def test_mode_preserves_legacy_paths_and_survives_path_changes(self):
+        self.config.parent.mkdir(parents=True)
+        self.config.write_text(json.dumps({"schema": 1, "jp": "moved"}), encoding="utf-8")
+        self.assertEqual(paths.load_settings()["mode"], "cautious")
+        saved = paths.save_mode("relaxed")
+        self.assertEqual(saved["jp"], "moved")
+        self.assertEqual(paths.save_settings({"jp": str(self.jp)})["mode"], "relaxed")
+        self.assertEqual(paths.load_settings()["jp"], str(self.jp))
+        with self.assertRaises(ValueError):
+            paths.save_mode("invalid")
+        self.assertEqual(paths.load_settings()["mode"], "relaxed")
+
+    def test_actions_use_selected_mode_only_when_they_need_it(self):
+        settings = {"cn": str(self.cn), "jp": str(self.jp), "launcher": str(self.launcher), "mode": "relaxed"}
+        for action in ("apply", "finish-update", "plan", "play", "details"):
+            cmd = desktop_backend.command(action, settings)
+            self.assertEqual(cmd[cmd.index("--mode") + 1], "relaxed")
+        for action in ("guarded-start", "check-online", "status", "prepare-update", "recover-update", "restore"):
+            self.assertNotIn("--mode", desktop_backend.command(action, settings))
 
     def test_validate_only_action_inputs_with_actual_region_filter(self):
         jp_only = {"jp": str(self.jp.parent.parent), "cn": str(self.root / "missing"), "launcher": ""}
@@ -74,5 +95,9 @@ class DesktopPathsTests(unittest.TestCase):
             self.assertEqual(paths.detect_settings(saved)["cn"], "")
         with self.assertRaises(ValueError):
             paths.validate_settings({}, "details")
-        paths.REPORT_FILE.touch()
+        report = paths.mode_report_path(paths.PROJECT / "local-data", "cautious")
+        report.parent.mkdir(parents=True)
+        report.touch()
         self.assertEqual(paths.validate_settings({}, "details"), dict.fromkeys(paths.FIELDS, ""))
+        with self.assertRaises(ValueError):
+            paths.validate_settings({"mode": "relaxed"}, "details")

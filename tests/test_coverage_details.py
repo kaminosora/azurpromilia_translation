@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from coverage_details import FILENAME, resource_rows, staged_ui_values, write_details
+from coverage_report import summary
 
 
 class ParsedReport(HTMLParser):
@@ -60,6 +61,7 @@ class CoverageDetailsTest(unittest.TestCase):
             (stage / "retained-active.jsonl").write_text(
                 "\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
             archived = ParsedReport(write_details(stage))
+            self.assertIn("旧版补丁（未记录模式）", (stage / FILENAME).read_text(encoding="utf-8"))
             self.assertEqual(archived.links, ["retained-active.jsonl", "report.json"])
             path = write_details(stage, cache / FILENAME)
             published = ParsedReport(path)
@@ -78,6 +80,49 @@ class CoverageDetailsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "行数"):
                 write_details(stage, path)
             self.assertEqual(stat.st_mtime_ns, path.stat().st_mtime_ns)
+
+    def test_relaxed_audit_lists_only_written_rows_and_counts_them_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stage = Path(temp) / "stages" / "v2"
+            stage.mkdir(parents=True)
+            plan = {"mode": "relaxed", "versions": {"active": {"JP": "2", "CN": "1"}}, "entries": []}
+            (stage / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+            active = {"counts": {"translated": 3, "protected_shop": 1}, "tables": 2, "rows": 4, "by_table": {},
+                      "relaxed_counts": {"number_mismatch": 1, "format_mismatch": 1}}
+            report = {"active": active, "static_ui": [], "texture_selection": {"counts": {}, "candidate_images": 0},
+                      "unique_atlas_labels": 0, "media": [], "media_selection": {"skipped": {}}, "fonts": []}
+            (stage / "report.json").write_text(json.dumps(report), encoding="utf-8")
+            def row(table, reason, row_id, jp, cn):
+                return {"table": table, "reason": reason, "id": row_id, "jp": jp, "cn": cn}
+            kept = row("mall_web", "protected_shop", "2", "100", "60")
+            extras = [row("skill", "number_mismatch", "3", "2", "1"),
+                      row("skill", "format_mismatch", "9223372036854775807", "{0}", "</script>{1}")]
+            (stage / "retained-active.jsonl").write_text(json.dumps(kept), encoding="utf-8")
+            relaxed_path = stage / "relaxed-active.jsonl"
+            relaxed_path.write_text("\n".join(map(json.dumps, extras)), encoding="utf-8")
+            path = write_details(stage, Path(temp) / FILENAME)
+            page = ParsedReport(path)
+            self.assertIn("stages/v2/relaxed-active.jsonl", page.links)
+            self.assertNotIn("</script>", page.scripts[0])
+            data = json.loads(page.scripts[0])
+            self.assertEqual(data["mode"], "relaxed")
+            self.assertEqual(data["rows"], [kept])
+            self.assertEqual(data["relaxedRows"], extras)
+            self.assertIn("宽松模式额外写入中文 2 条", path.read_text(encoding="utf-8"))
+            markdown = summary(report, plan)
+            self.assertIn("其中 3 行实际写入中文", markdown)
+            self.assertIn("宽松模式额外改写 2 行", markdown)
+            self.assertIn("商城价格或购买权益差异 | 1", markdown)
+            self.assertIn("未能确认数字等值 | 0", markdown)
+            relaxed_path.write_text(json.dumps(extras[0]), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "宽松额外改写明细"):
+                write_details(stage, path)
+            plan["mode"] = "cautious"
+            (stage / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+            cautious = ParsedReport(write_details(stage, path))
+            self.assertEqual(json.loads(cautious.scripts[0])["relaxedRows"], [])
+            self.assertNotIn("stages/v2/relaxed-active.jsonl", cautious.links)
+            self.assertIn("谨慎模式", path.read_text(encoding="utf-8"))
 
     def test_build_outcomes_override_earlier_pass_and_merge_layers(self):
         report = {

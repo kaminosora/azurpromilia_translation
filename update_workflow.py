@@ -102,6 +102,9 @@ def show_status(jp, state):
     phases = {"applying": "替换中断，可按同一计划重试或执行「还原日服原件」", "installed": "已完成替换",
               "restoring": "还原中断，请先重新执行「还原日服原件」", "restored": "已完成还原"}
     print("最近操作：" + phases[phase])
+    if phase in ("installed", "applying", "restoring"):
+        from coverage_report import mode_label
+        print("安装记录的文本模式：" + mode_label(status.get("mode")))
     print("版本清单：" + ("符合操作记录" if status["same_version"] else "已变化或不完整，旧备份不能写回"))
     labels = {"patched": "汉化", "original": "原版", "previous_patch": "上一份汉化", "missing": "已移除",
               "unknown": "不同版本或其他修改"}

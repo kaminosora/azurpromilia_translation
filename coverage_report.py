@@ -1,18 +1,31 @@
 """Write a readable overview alongside the detailed native resource plan."""
 
 
+def mode_label(mode):
+    if mode is None:
+        return "旧版补丁（未记录模式）"
+    return {"cautious": "谨慎模式", "relaxed": "宽松模式"}[mode]
+
+
 def summary(report, plan):
     layer = report["active"]
     v = plan["versions"]["active"]
     counts = layer["counts"]
     changed = counts.get("translated", 0) + counts.get("reviewed_interaction", 0)
     table = layer["by_table"]
-    lines = ["# 本版本汉化范围", "", f"日服热更 {v['JP']}，国服热更 {v['CN']}。"
+    lines = ["# 本版本汉化范围", "", f"{mode_label(plan.get('mode'))}。日服热更 {v['JP']}，国服热更 {v['CN']}。"
              f"共生成 {len(plan['entries'])} 个日服资源文件。", "",
              f"主表共有 {layer['tables']} 张语言表、{layer['rows']:,} 行。"
              f"其中 {changed:,} 行实际写入中文，{counts.get('identical', 0):,} 行原文相同，"
-             f"{counts.get('empty_jp', 0):,} 行是日服空槽。", "",
-             "| 部分常用文本 | 改写行数 |", "| --- | ---: |"]
+             f"{counts.get('empty_jp', 0):,} 行是日服空槽。", ""]
+    if plan.get("mode") == "relaxed":
+        relaxed = layer["relaxed_counts"]
+        numbers = relaxed.get("number_mismatch", 0)
+        formats = relaxed.get("format_mismatch", 0)
+        lines += [f"已写入的中文里，宽松模式额外改写 {numbers + formats:,} 行，"
+                  f"其中数字差异 {numbers:,} 行、格式或参数差异 {formats:,} 行。"
+                  " [查看宽松额外改写清单](relaxed-active.jsonl)", ""]
+    lines += ["| 部分常用文本 | 改写行数 |", "| --- | ---: |"]
     for name, label in (("story_text","剧情台词"), ("story_convenient","剧情简易对话"),
                         ("task_target","任务目标"), ("common_item","通用物品"),
                         ("skill","技能"), ("skill_level","技能等级说明")):
@@ -20,7 +33,7 @@ def summary(report, plan):
             lines.append(f"| {label}（`{name}`） | {table[name].get('translated', 0):,} |")
     lines += ["", "## 主表保留原因", "",
               "| 原因 | 行数 |", "| --- | ---: |"]
-    for key, label in (("jp_not_implemented","日服标注未实装"),("regional_price","地区金额"),
+    for key, label in (("protected_shop","商城价格或购买权益差异"),("jp_not_implemented","日服标注未实装"),("regional_price","地区金额"),
                        ("regional_service","渠道或发行差异"),("number_mismatch","未能确认数字等值"),
                        ("format_mismatch","未能确认格式或参数兼容"),("jp_only","仅日服有此键"),
                        ("empty_cn","国服缺译")):

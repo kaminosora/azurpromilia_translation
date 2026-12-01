@@ -1,16 +1,16 @@
-"""Locate the two PC clients and persist the desktop window's path selection."""
+"""Locate the two PC clients and persist the desktop window's preferences."""
 
 import json
 import os
 from pathlib import Path
 
-from translate import DEFAULTS, PROJECT, atomic_write, data_dir
+from translate import DEFAULTS, PROJECT, atomic_write, data_dir, exclusive
 
 
 SETTINGS_FILE = PROJECT / "local-state" / "desktop-paths.json"
-REPORT_FILE = PROJECT / "local-data" / "未对齐明细.html"
 LAUNCHER = "AZUPRO_JP_Gamelauncher"
 FIELDS = ("jp", "cn", "launcher")
+MODE_NAMES = {"cautious": "谨慎", "relaxed": "宽松"}
 LABELS = {"jp": "日服游戏", "cn": "国服游戏", "launcher": "日服启动器"}
 NEEDS_BOTH = {"plan", "apply", "finish-update", "inventory", "details", "play"}
 NEEDS_JP = {"status", "restore", "prepare-update", "recover-update", "check-online", "guarded-start"}
@@ -20,6 +20,10 @@ def _values(settings):
     return {key: settings.get(key, "").strip() if isinstance(settings.get(key), str) else "" for key in FIELDS}
 
 
+def mode_report_path(cache, mode):
+    return cache / f"{MODE_NAMES[mode]}模式明细.html"
+
+
 def load_settings():
     try:
         settings = json.loads(SETTINGS_FILE.read_text(encoding="utf-8-sig"))
@@ -27,7 +31,8 @@ def load_settings():
         settings = {}
     if not isinstance(settings, dict) or settings.get("schema") != 1:
         settings = {}
-    return _values(settings)
+    mode = settings.get("mode", "cautious")
+    return {**_values(settings), "mode": mode if isinstance(mode, str) and mode in MODE_NAMES else "cautious"}
 
 
 def _absolute(value):
@@ -144,21 +149,33 @@ def detect_settings(current):
     return result
 
 
+def _save(changes):
+    with exclusive(SETTINGS_FILE.parent):
+        saved = {**load_settings(), **changes}
+        raw = json.dumps({"schema": 1, **saved}, ensure_ascii=False, indent=2).encode("utf-8")
+        atomic_write(SETTINGS_FILE, raw)
+    return saved
+
+
+def save_mode(mode):
+    if mode not in MODE_NAMES:
+        raise ValueError("请选择谨慎或宽松文本模式")
+    return _save({"mode": mode})
+
+
 def save_settings(settings):
     result = _values(settings)
     for key, value in result.items():
         if value:
             result[key] = str(_resolve(key, value))
-    raw = json.dumps({"schema": 1, **result}, ensure_ascii=False, indent=2).encode("utf-8")
-    atomic_write(SETTINGS_FILE, raw)
-    return result
+    return _save(result)
 
 
 def validate_settings(settings, action):
     if action not in NEEDS_BOTH | NEEDS_JP:
         raise ValueError(f"未知操作：{action}")
     result = _values(settings)
-    if action == "details" and REPORT_FILE.is_file():
+    if action == "details" and mode_report_path(PROJECT / "local-data", settings.get("mode", "cautious")).is_file():
         return result
     for key in (("jp", "cn") if action in NEEDS_BOTH else ("jp",)):
         if not result[key]:

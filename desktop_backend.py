@@ -3,7 +3,7 @@
 from pathlib import Path
 import sys
 
-from paths_config import detect_settings, load_settings, save_settings, validate_settings
+from paths_config import detect_settings, load_settings, save_mode, save_settings, validate_settings
 from translate import PROJECT
 
 
@@ -16,6 +16,8 @@ def command(action, settings):
     for name in ("jp", "cn", "launcher"):
         if paths.get(name):
             argv.extend(["--" + name, str(paths[name])])
+    if action in ("plan", "details", "apply", "finish-update", "play"):
+        argv.extend(["--mode", settings.get("mode", "cautious")])
     return argv
 
 

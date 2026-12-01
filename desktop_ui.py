@@ -11,6 +11,8 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, ttk
 
+from paths_config import MODE_NAMES
+
 
 BG = "#F2F5F5"
 PAPER = "#FFFFFF"
@@ -24,13 +26,17 @@ FAMILY = "Microsoft YaHei UI"
 
 TOOLS = (
     ("check-online", "检查更新信息"), ("status", "检查安装状态"),
-    ("plan", "生成覆盖报告"), ("details", "查看上次未对齐明细"),
+    ("plan", "生成覆盖报告"), ("details", "查看本模式明细"),
     ("prepare-update", "仅准备官方更新"), ("finish-update", "更新后仅替换"),
     ("apply", "直接替换资源"), ("restore", "还原日服原件"),
     ("recover-update", "意外热更后恢复"),
 )
 NAMES = dict(TOOLS, **{"guarded-start": "还原并启动查更", "play": "替换并启动游玩"})
 PATHS = (("cn", "国服游戏目录"), ("jp", "日服游戏目录"), ("launcher", "日服官方启动器"))
+MODE_HINTS = {
+    "cautious": "数字或格式未对齐时保留日文。商城价格、到账数量和地区专属内容使用日服原文。",
+    "relaxed": "采用国服数值和文字格式，部分参数或富文本可能显示异常。商城价格、到账数量和地区专属内容仍使用日服原文。",
+}
 
 
 def label(parent, text, *, size=10, color=INK, background=None, bold=False, **kwargs):
@@ -49,6 +55,8 @@ class TranslationWindow:
         self.pages = {}
         self.tabs = {}
         self.settings = {key: "" for key, _ in PATHS}
+        self.mode = tk.StringVar(master=root, value="cautious")
+        self.mode_hint = tk.StringVar(master=root, value=MODE_HINTS["cautious"])
         self.page = "home"
         self.result = {}
         self.last_line = ""
@@ -83,9 +91,12 @@ class TranslationWindow:
             build(page)
         self.show("home")
         try:
-            self.settings.update(backend.load_settings())
+            saved = backend.load_settings()
+            self.settings.update({key: saved.get(key, "") for key, _ in PATHS})
+            self.mode.set(saved.get("mode", "cautious"))
         except (OSError, ValueError) as exc:
-            self.append(f"无法读取已保存的目录：{exc}\n")
+            self.append(f"无法读取已保存的设置：{exc}\n")
+        self.mode_hint.set(MODE_HINTS[self.mode.get()])
         self.fill_paths(self.settings)
         self.detect(initial=True)
 
@@ -108,6 +119,10 @@ class TranslationWindow:
                       lightcolor=[("active", active)], darkcolor=[("active", active)])
         style.configure("Settings.TEntry", padding=(self.u(7), self.u(5)), bordercolor=LINE,
                         fieldbackground=PAPER, foreground=INK)
+        style.configure("Mode.TRadiobutton", background=BG, foreground=INK, font=(FAMILY, 10),
+                        padding=(self.u(5), self.u(3)), focuscolor=TEAL)
+        style.map("Mode.TRadiobutton", background=[("active", BG)],
+                  foreground=[("disabled", "#83918F"), ("selected", TEAL)])
         style.configure("Activity.Horizontal.TProgressbar", troughcolor="#DCE6E4",
                         background=TEAL, borderwidth=0, thickness=self.u(4))
 
@@ -162,8 +177,24 @@ class TranslationWindow:
         self.controls.append(button)
         return button
 
+    def mode_heading(self, page, title):
+        heading = tk.Frame(page, bg=BG)
+        heading.pack(fill="x")
+        label(heading, title, size=16, bold=True).pack(side="left")
+        options = tk.Frame(heading, bg=BG)
+        options.pack(side="right")
+        label(options, "文本模式", size=10, color=MUTED).pack(side="left", padx=(0, self.u(5)))
+        for mode, title in MODE_NAMES.items():
+            control = ttk.Radiobutton(options, text=title, variable=self.mode, value=mode,
+                                      style="Mode.TRadiobutton", command=self.select_mode, cursor="hand2")
+            control.pack(side="left")
+            self.controls.append(control)
+        hint = label(page, "", textvariable=self.mode_hint, color=MUTED, size=9, justify="left")
+        hint.pack(fill="x", pady=(self.u(2), self.u(7)))
+        hint.bind("<Configure>", lambda event: hint.configure(wraplength=max(60, event.width - 2)))
+
     def make_home(self, page):
-        label(page, "启动日服", size=16, bold=True).pack(anchor="w", pady=(0, self.u(8)))
+        self.mode_heading(page, "启动日服")
         cards = (
             ("01", "让官方检查更新", "进入游戏完成资源检查或热更，随后退出日服游戏和托盘启动器。",
              "guarded-start", "Soft.TButton"),
@@ -189,7 +220,7 @@ class TranslationWindow:
                 row=0, column=2, padx=(self.u(12), 0))
 
     def make_tools(self, page):
-        label(page, "资源工具", size=16, bold=True).pack(anchor="w", pady=(0, self.u(9)))
+        self.mode_heading(page, "资源工具")
         body = tk.Frame(page, bg=PAPER, highlightbackground=LINE, highlightthickness=1,
                         padx=self.u(15), pady=self.u(5))
         body.pack(fill="x")
@@ -302,9 +333,21 @@ class TranslationWindow:
             self.status(str(exc), ERROR)
             self.append(f"路径保存失败：{exc}\n")
             return
-        self.settings = saved
+        self.settings = {key: saved[key] for key, _ in PATHS}
         self.fill_paths(saved)
         self.status("已保存客户端路径。")
+
+    def select_mode(self):
+        mode = self.mode.get()
+        try:
+            self.backend.save_mode(mode)
+        except (OSError, ValueError) as exc:
+            self.mode.set(self.backend.load_settings().get("mode", "cautious"))
+            self.status(str(exc), ERROR)
+            self.append(f"模式保存失败：{exc}\n")
+        else:
+            self.status(f"已选择{MODE_NAMES[mode]}模式，下次生成报告或替换资源时生效。")
+        self.mode_hint.set(MODE_HINTS[self.mode.get()])
 
     def begin(self, action, worker):
         if self.busy:
@@ -351,7 +394,7 @@ class TranslationWindow:
             self.show("paths")
             self.status("请先保存已修改的路径。", ERROR)
             return
-        settings = self.settings.copy()
+        settings = {**self.settings, "mode": self.mode.get()}
         def worker():
             try:
                 cmd = self.backend.command(action, settings)

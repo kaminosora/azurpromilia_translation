@@ -32,6 +32,12 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def checked_mode(mode):
+    from gameplay import MODES
+    require(mode in MODES, "补丁缺少有效文本模式，请用当前工具重新生成后替换。原有备份可继续还原。")
+    return mode
+
+
 def digest(path):
     hasher = hashlib.sha256()
     with path.open("rb") as source:
@@ -265,7 +271,7 @@ class NativeInstallation:
         counts = {}
         for item in files:
             counts[item["status"]] = counts.get(item["status"], 0) + 1
-        return {"phase": receipt["phase"], "same_version": self.same_version(receipt),
+        return {"phase": receipt["phase"], "mode": receipt.get("mode"), "same_version": self.same_version(receipt),
                 "files": files, "counts": counts}
 
     def check_old_version(self, old, planned_originals):
@@ -346,10 +352,11 @@ class NativeInstallation:
         entries = checked_entries(plan)
         require(plan.get("source_regions") == ["CN", "JP"],
                 "此补丁未登记国服和日服双端来源，请使用当前工具重新生成，再执行替换。")
+        mode = checked_mode(plan.get("mode"))
         declared = checked_manifests(plan.get("manifests", {}))
         require(declared, "暂存计划缺少客户端版本清单")
         planned_originals = {e["path"]: e["original_sha256"] for e in entries}
-        plan_id = hashlib.sha256(json.dumps([entries, declared, plan.get("versions")],
+        plan_id = hashlib.sha256(json.dumps([entries, declared, plan.get("versions"), mode],
                                             sort_keys=True).encode("utf-8")).hexdigest()
         version = identity(self.jp, entries, declared)
         check_plan_version(version, declared)
@@ -410,7 +417,7 @@ class NativeInstallation:
                 copy_atomically(local_path(self.jp, name), backup, item["original_sha256"])
             else:
                 require(digest(backup) == item["original_sha256"], f"原版备份损坏：{name}")
-        r = {"schema": 1, "installation": self.location, "phase": "applying", "entries": entries, "plan_id": plan_id,
+        r = {"schema": 1, "installation": self.location, "phase": "applying", "entries": entries, "plan_id": plan_id, "mode": mode,
              "previous": previous, "manifests": declared, "identity": version, "versions": plan.get("versions")}
         require(self.same_version(r), "备份期间游戏发生更新，未写入游戏")
         ensure_no_target_downloads(self.jp, entries)

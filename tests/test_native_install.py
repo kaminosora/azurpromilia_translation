@@ -78,7 +78,7 @@ class NativeTransactionTests(unittest.TestCase):
             entries.append({"path": n, "original_sha256": sha(self.originals[n]), "patched_sha256": sha(contents[n])})
         manifests = {self.manifest.relative_to(self.jp).as_posix(): sha(self.manifest.read_bytes())}
         self.planfile = self.stage / "plan.json"
-        self.planfile.write_text(json.dumps({"schema": 1, "source_regions": ["CN", "JP"], "entries": entries,
+        self.planfile.write_text(json.dumps({"schema": 1, "source_regions": ["CN", "JP"], "mode": "cautious", "entries": entries,
                                              "manifests": manifests, "versions": {"JP": revision}}))
         return contents
 
@@ -100,6 +100,59 @@ class NativeTransactionTests(unittest.TestCase):
             self.install()
         self.check(self.contents)
         self.assertEqual(self.restore()["action"], "restored")
+        self.check(self.originals)
+
+    def test_unmarked_plan_can_only_be_restored(self):
+        self.install()
+        install = self.installation()
+        receipt = install.load()
+        del receipt["mode"]
+        install.journal(receipt)
+        plan = json.loads(self.planfile.read_bytes())
+        del plan["mode"]
+        self.planfile.write_text(json.dumps(plan))
+        with self.assertRaisesRegex(ValueError, "有效文本模式"):
+            self.install()
+        self.check(self.contents)
+        self.restore()
+        self.check(self.originals)
+
+    def test_uncached_mode_preview_leaves_install_alone_and_apply_rebuilds_from_originals(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import full_translation
+        self.install()
+        cache = self.state.parent / "cache"
+        options = ["--jp", str(self.jp), "--cn", str(self.jp), "--state", str(self.state),
+                   "--cache", str(cache), "--mode", "relaxed"]
+
+        def build(regions, destination, build_allowed=True, *, mode):
+            self.assertEqual(mode, "relaxed")
+            if not build_allowed:
+                return None
+            self.check(self.originals)
+            self.contents = self.prepare(2, self.names)
+            plan = json.loads(self.planfile.read_bytes())
+            plan["mode"] = mode
+            self.planfile.write_text(json.dumps(plan))
+            return self.stage
+
+        def details(stage, destination=None):
+            if destination:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text("test report")
+
+        with patch.object(full_translation, "cached_stage", side_effect=build), \
+             patch.object(full_translation, "data_dir", return_value=self.jp), \
+             patch.object(full_translation, "closed_game"), patch.object(full_translation, "describe"), \
+             patch.object(full_translation, "write_details", side_effect=details), redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(ValueError, "还原日服原件"):
+                full_translation.main(["plan", *options])
+            self.check(self.contents)
+            full_translation.main(["apply", *options])
+        self.assertEqual(self.installation().inspect()["mode"], "relaxed")
+        self.check(self.contents)
+        self.restore()
         self.check(self.originals)
 
     def test_player_revision_is_checked_without_allowing_player_edits(self):

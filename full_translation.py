@@ -30,7 +30,9 @@ MODULES = ("full_translation.py", "gameplay.py", "gametables.py", "local_catalog
            "coverage_report.py", "graphics_atlas_fit.py", "version_preflight.py")
 
 
-def fingerprint(regions):
+def fingerprint(regions, mode="cautious"):
+    if mode not in gameplay.MODES:
+        raise ValueError(f"未知文本模式：{mode}")
     inputs = {}
     for region, root in regions.items():
         data = catalog_hashes(root, region)
@@ -46,7 +48,7 @@ def fingerprint(regions):
     tree = ast.parse((PROJECT / "full_translation.py").read_bytes())
     tree.body = [node for node in tree.body if not (isinstance(node, ast.FunctionDef) and node.name in ("main", "describe"))]
     engine["full_translation.py"] = sha(ast.dump(tree).encode())
-    encoded = json.dumps([engine, inputs], sort_keys=True).encode()
+    encoded = json.dumps([engine, inputs, mode], sort_keys=True).encode()
     return hashlib.sha256(encoded).hexdigest(), inputs
 
 
@@ -64,7 +66,7 @@ def validate_files(stage, jp, entries):
             raise ValueError(f"生成文件回读不一致：{name}")
 
 
-def build_stage(regions, destination, temp, inputs):
+def build_stage(regions, destination, temp, inputs, mode="cautious"):
     from static_ui import build_static_ui
     from graphics_media import build_story_videos
     from graphics_textures import build_textures
@@ -94,9 +96,12 @@ def build_stage(regions, destination, temp, inputs):
             continue
         result = layer_dir / "translated"
         retained = destination / f"retained-{layer}.jsonl"
+        relaxed = destination / f"relaxed-{layer}.jsonl" if mode == "relaxed" else None
         report[layer] = gameplay.build(layer_dir / "JP", layer_dir / "CN", result, retained,
-                                       table_translations=table_translations)
+                                       table_translations=table_translations, mode=mode, relaxed_path=relaxed)
         report[layer]["retained_rows_file"] = retained.name
+        if relaxed is not None:
+            report[layer]["relaxed_rows_file"] = relaxed.name
         for kind in ("table", "pool"):
             original = jp_meta[kind]
             path = original["path"]
@@ -162,7 +167,7 @@ def build_stage(regions, destination, temp, inputs):
                    for key, status in labels.items() if status == "replaced"}
     report["unique_atlas_labels"] = len(atlas_labels)
     validate_files(destination, jp, entries)
-    plan = {"schema": 1, "source_regions": ["CN", "JP"], "manifests": manifests,
+    plan = {"schema": 1, "source_regions": ["CN", "JP"], "mode": mode, "manifests": manifests,
             "versions": versions, "entries": entries}
     for name, obj in (("report.json", report), ("plan.json", plan)):
         (destination / name).write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -190,11 +195,11 @@ def update_picture_report(report):
                                                   if k in row["layers"])) for k in pictures["by_layer"]}
 
 
-def cached_stage(regions, cache, build_allowed=True):
+def cached_stage(regions, cache, build_allowed=True, *, mode="cautious"):
     cache = cache.resolve()
     if any(cache.is_relative_to(root.parent) for root in regions.values()):
         raise ValueError("补丁工作目录须位于所有游戏安装目录之外")
-    key, inputs = fingerprint(regions)
+    key, inputs = fingerprint(regions, mode)
     destination = cache / "stages" / key
     if not (destination / "plan.json").exists():
         if not build_allowed:
@@ -205,16 +210,21 @@ def cached_stage(regions, cache, build_allowed=True):
                 with tempfile.TemporaryDirectory(prefix="building-", dir=destination.parent) as workspace:
                     working = Path(workspace)
                     staged = working / "result"
-                    build_stage(regions, staged, working, inputs)
-                    if fingerprint(regions)[0] != key:
+                    build_stage(regions, staged, working, inputs, mode)
+                    if fingerprint(regions, mode)[0] != key:
                         raise ValueError("构建过程中客户端版本或工具发生了变化，请重试")
                     staged.rename(destination)
+    plan = json.loads(native_install.local_path(destination, "plan.json").read_bytes())
+    if plan.get("mode") != mode:
+        raise ValueError("缓存补丁与所选文本模式不符，请检查该版本的生成目录。")
     return destination
 
 
 def describe(stage):
+    from coverage_report import mode_label
     report = json.loads((stage / "report.json").read_bytes())
     plan = json.loads((stage / "plan.json").read_bytes())
+    print(f"文本替换条件：{mode_label(plan.get('mode'))}")
     for layer in ("active", "builtin"):
         section = report[layer]
         if section.get("skipped"):
@@ -222,11 +232,14 @@ def describe(stage):
             continue
         counts = section["counts"]
         print(f"{layer} 主语言表：{section['tables']} 张，同键改写 {counts.get('translated', 0):,} 行，"
-              f"另有 {counts.get('reviewed_interaction', 0)} 条人工核对交互词，"
               f"原文相同 {counts.get('identical', 0):,} 行。")
+        if plan.get("mode") == "relaxed":
+            extra = section["relaxed_counts"]
+            print(f"其中宽松额外改写：数字差异 {extra.get('number_mismatch', 0):,} 行，"
+                  f"格式差异 {extra.get('format_mismatch', 0):,} 行。")
         print("保留日服原值：" + "，".join(f"{label} {counts.get(k, 0):,}" for k, label in (
             ("jp_not_implemented", "标注未实装"), ("jp_only", "日服独有键"), ("regional_price", "金额"),
-            ("regional_service", "渠道/发行差异"),
+            ("protected_shop", "商城价格或购买权益差异"), ("regional_service", "渠道/发行差异"),
             ("number_mismatch", "数字差异"), ("format_mismatch", "格式差异"), ("empty_cn", "国服缺译"))))
     for part in report["static_ui"]:
         if "stats" in part:
@@ -247,6 +260,7 @@ def describe(stage):
 
 
 def main(argv=None):
+    from paths_config import mode_report_path
     cli = argparse.ArgumentParser(description="从本机资源生成、安装或还原日服游戏内简中。")
     cli.add_argument("action", choices=["plan", "apply", "restore", "inventory", "status", "details",
                                        "prepare-update", "finish-update", "recover-update", "check-online", "guarded-start", "play"])
@@ -255,12 +269,16 @@ def main(argv=None):
     cli.add_argument("--state", type=Path, default=PROJECT / "local-state")
     cli.add_argument("--cache", type=Path, default=PROJECT / "local-data")
     cli.add_argument("--stage", type=Path, help="使用已经生成的完整补丁目录")
+    cli.add_argument("--mode", choices=gameplay.MODES, help="主表文本替换条件：cautious 谨慎（默认），relaxed 宽松")
     cli.add_argument("--launcher", type=Path, help="日服官方启动器路径（查更启动和汉化游玩使用）")
     args = cli.parse_args(argv)
+    mode = args.mode or "cautious"
     latest_details = args.cache.resolve() / "未对齐明细.html"
-    if args.action == "details" and not args.stage and latest_details.is_file():
-        print(f"打开上一次生成的明细：{latest_details}")
-        os.startfile(str(latest_details))
+    mode_details = mode_report_path(latest_details.parent, mode)
+    selected_details = mode_details if args.mode else latest_details
+    if args.action == "details" and not args.stage and selected_details.is_file():
+        print(f"打开上一次生成的明细：{selected_details}")
+        os.startfile(str(selected_details))
         return
     jp = data_dir(args.jp, "JP")
     if args.action in ("check-online", "guarded-start"):
@@ -309,29 +327,40 @@ def main(argv=None):
         update_workflow.ensure_install_allowed(native_install.NativeInstallation(jp, args.state), finish_update)
     if args.stage and args.action != "inventory":
         stage = args.stage.resolve()
+        plan_mode = json.loads(native_install.local_path(stage, "plan.json").read_bytes()).get("mode")
+        if args.mode and plan_mode != args.mode:
+            raise ValueError("指定的补丁目录与所选模式不符，请选择该模式的补丁目录或重新生成。")
+        if installing:
+            native_install.checked_mode(plan_mode)
     else:
         regions = {"JP": jp, "CN": data_dir(args.cn, "CN")}
         if args.action == "inventory":
             from inventory import inventory
             print(json.dumps(inventory(regions), ensure_ascii=False, indent=2))
             return
-        stage = cached_stage(regions, args.cache, build_allowed=False)
+        stage = cached_stage(regions, args.cache, build_allowed=False, mode=mode)
         if not stage:
             install = native_install.NativeInstallation(jp, args.state)
-            receipt = install.load()
-            if receipt:
-                remaining = [r["path"] for r in install.inspect_files(receipt, backups=False)
-                             if r["status"] in ("patched", "previous_patch")]
-                if remaining:
-                    action = ("先退出游戏，运行「仅准备官方更新」" if install.same_version(receipt) else
-                              "等日服完成热更，退出后运行「意外热更后恢复」尝试定点还原")
-                    raise ValueError(f"构建需要读取日服原件。请{action}。仍匹配旧补丁的文件：\n" + "\n".join(remaining))
+            with exclusive(install.lock):
+                receipt = install.load()
+                if receipt and any(r["status"] in ("patched", "previous_patch")
+                                   for r in install.inspect_files(receipt, backups=False)):
+                    if not install.same_version(receipt):
+                        raise ValueError("日服清单已变化。请在日服完成热更并退出后使用「意外热更后恢复」。")
+                    if not installing:
+                        raise ValueError("生成此模式的报告需要日服原件。请先执行「还原日服原件」，再生成报告。")
+                    update_workflow.ensure_install_allowed(install, finish_update)
+                    print("此模式尚无本版缓存。正在从本地已验证的备份还原日服，再生成所选补丁。", flush=True)
+                    result = install.restore()
+                    if result["action"] not in ("restored", "official"):
+                        raise ValueError("日服状态在准备构建时发生变化，请检查安装状态后重试。")
             print("将从本机两服的当前版本构建补丁，游戏文件不会在构建阶段更改。", flush=True)
-            stage = cached_stage(regions, args.cache)
+            stage = cached_stage(regions, args.cache, mode=mode)
     if not args.stage:
         write_details(stage)
-        write_details(stage, latest_details)
-        details = latest_details
+        write_details(stage, mode_details)
+        atomic_write(latest_details, mode_details.read_bytes())
+        details = mode_details
     else:
         details = stage / "未对齐明细.html"
     if args.action == "details":

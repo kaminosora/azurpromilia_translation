@@ -12,10 +12,15 @@ class TestBackend:
     def __init__(self):
         self.paths = {"cn": "CN", "jp": "JP", "launcher": ""}
         self.commands = []
+        self.mode = "cautious"
+        self.command_settings = []
         self.script = "print('已完成测试', flush=True)"
 
     def load_settings(self):
-        return self.paths.copy()
+        return {**self.paths, "mode": self.mode}
+
+    def save_mode(self, value):
+        self.mode = value
 
     def detect_settings(self, current):
         return current.copy()
@@ -28,6 +33,7 @@ class TestBackend:
         if not paths["jp"]:
             raise ValueError("需要日服目录")
         self.commands.append(action)
+        self.command_settings.append(paths.copy())
         return [sys.executable, "-X", "utf8", "-u", "-c", self.script]
 
 
@@ -88,6 +94,28 @@ class DesktopWindowTest(unittest.TestCase):
         self.wait()
         self.assertEqual(self.app.page, "log")
         self.assertIn("版本已变化", self.app.footer.cget("text"))
+
+    def test_mode_selection_is_shared_and_does_not_save_pending_paths(self):
+        def choices(title):
+            return [control for control in self.app.controls if control.winfo_class() == "TRadiobutton"
+                    and control.cget("text") == title]
+        cautious, relaxed = choices("谨慎"), choices("宽松")
+        self.assertEqual(len(relaxed), 2)
+        self.assertTrue(all(control.instate(["selected"]) for control in cautious))
+        self.app.vars["jp"].set("pending")
+        relaxed[0].invoke()
+        self.assertTrue(all(control.instate(["selected"]) for control in relaxed))
+        self.assertEqual(self.backend.mode, "relaxed")
+        self.assertIn("富文本", self.app.mode_hint.get())
+        self.assertEqual(self.backend.paths["jp"], "JP")
+        self.assertEqual(self.app.form()["jp"], "pending")
+        self.app.vars["jp"].set("JP")
+        self.button("plan").invoke()
+        self.wait()
+        self.assertEqual(self.backend.command_settings[-1]["mode"], "relaxed")
+        self.app.show("tools")
+        cautious[1].invoke()
+        self.assertEqual(self.backend.mode, "cautious")
 
     def test_startup_never_silently_switches_a_saved_installation(self):
         self.backend.detect_settings = lambda paths: dict(paths, jp="OTHER", launcher="OTHER_LAUNCHER")

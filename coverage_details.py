@@ -1,4 +1,4 @@
-"""Build a local, searchable view of the gameplay rows retained in Japanese."""
+"""Build a local, searchable view of retained and relaxed gameplay rows."""
 
 import argparse
 import base64
@@ -13,6 +13,7 @@ import re
 import tempfile
 from urllib.parse import quote
 
+from coverage_report import mode_label
 from translate import atomic_write
 
 
@@ -21,6 +22,7 @@ MISMATCH = ("number_mismatch", "format_mismatch")
 REASONS = {
     "number_mismatch": "数字或数量表述未对齐",
     "format_mismatch": "格式或参数未对齐",
+    "protected_shop": "商城价格或购买权益差异",
     "regional_price": "命中地区金额规则",
     "regional_service": "命中渠道或发行规则",
     "jp_only": "仅日服有此键",
@@ -68,6 +70,7 @@ h1{font-size:clamp(26px,4vw,42px);line-height:1.2;margin:5px 0 12px}p{margin:7px
 header{margin-bottom:24px}.muted,small{color:#475a65}
 .panel{background:white;border:1px solid #c8d3d8;border-radius:9px;overflow:hidden;margin:15px 0}
 details{padding:12px 16px}summary{cursor:pointer;font-weight:650;color:#084e5c}
+.view-choice{max-width:22em;margin-bottom:16px}.view-choice[hidden]{display:none}
 .filters{display:grid;grid-template-columns:minmax(165px,1fr) minmax(270px,1.7fr) minmax(220px,2fr);gap:14px;padding:16px}
 label{display:grid;gap:4px;font-size:14px;font-weight:650}input,select,button{font:inherit}
 input,select{border:1px solid #859ba5;border-radius:4px;background:#fff;color:inherit;padding:9px;min-width:0;width:100%}
@@ -88,23 +91,11 @@ th,td{padding:9px 12px;vertical-align:top;border-bottom:1px solid #dce3e7}tr:las
 _JS = r"""
 "use strict";
 const source = JSON.parse(document.getElementById("data").textContent);
-const {rows, labels, reasons, versions} = source;
+const {labels, reasons} = source;
 const q = (id) => document.getElementById(id);
 const mismatch = new Set(["number_mismatch","format_mismatch"]);
-const byTable = new Map();
-for (const row of rows) {
-  if (!byTable.has(row.table)) byTable.set(row.table, {total:0, num:0, fmt:0});
-  const tally = byTable.get(row.table);
-  tally.total++;
-  if (row.reason === "number_mismatch") tally.num++;
-  if (row.reason === "format_mismatch") tally.fmt++;
-}
 const title = name => labels[name] ? labels[name] + " · " + name : name;
 const num = value => value.toLocaleString("zh-CN");
-const sorted = [...byTable.keys()].sort((a,b) => {
-  const x = byTable.get(a), y = byTable.get(b);
-  return y.num+y.fmt-x.num-x.fmt || y.total-x.total || a.localeCompare(b);
-});
 function node(tag, text, className) {
   const e = document.createElement(tag);
   if (text != null) e.textContent = text;
@@ -131,33 +122,61 @@ function showResources() {
   q("resource-count").textContent = "当前筛选 " + num(count) + " 项";
 }
 otherType.addEventListener("change",showResources); otherSearch.addEventListener("input",showResources); showResources();
-q("version").textContent = "热更版本　日服 " + versions.JP + "　国服 " + versions.CN;
-const totals = [...byTable.values()].reduce((v,x) => [v[0]+x.num,v[1]+x.fmt], [0,0]);
-q("intro").textContent = "数字未对齐 " + num(totals[0]) + " 行，格式未对齐 " + num(totals[1]) +
-  " 行，共涉及 " + sorted.filter(n => byTable.get(n).num+byTable.get(n).fmt).length +
-  " 张语言表。切换筛选条件可查看全部 " + num(rows.length) + " 条非空保留原文。";
-const reason = q("reason"), table = q("table"), search = q("query");
-option(reason, "mismatch", "数字和格式未对齐");
-option(reason, "all", "全部保留原因");
-const present = new Set(rows.map(row => row.reason));
-for (const key of [...new Set([...Object.keys(reasons),...present])]) {
-  if (present.has(key)) option(reason, key, reasons[key] || key);
-}
-option(table,"","全部语言表");
-for (const name of sorted) {
-  option(table,name,title(name));
-  const t = byTable.get(name), tr = node("tr");
-  const nameCell = node("td"), button = node("button", title(name));
-  button.type = "button";
-  button.addEventListener("click", () => {
-    table.value = name; reason.value = t.num+t.fmt ? "mismatch" : "all"; search.value = "";
-    filter(); q("results").scrollIntoView();
-  });
-  nameCell.append(button); tr.append(nameCell,node("td",num(t.num)),node("td",num(t.fmt)),node("td",num(t.total-t.num-t.fmt)));
-  q("summary-body").append(tr);
+const view=q("view"), reason=q("reason"), table=q("table"), search=q("query");
+const extraReasons={number_mismatch:"放宽数字检查", format_mismatch:"放宽格式或参数检查"};
+option(view, "retained", "保留日文");
+if (source.mode === "relaxed") {
+  option(view, "relaxed", "宽松额外改写");
+  if (source.relaxedRows.length) view.value = "relaxed";
+} else {
+  view.closest("label").hidden = true;
 }
 const limit=40;
-let matched=[], page=0;
+let rows=[], matched=[], page=0;
+function changeView() {
+  const extra = view.value === "relaxed";
+  rows = extra ? source.relaxedRows : source.rows;
+  const byTable = new Map(), present = new Set();
+  for (const row of rows) {
+    if (!byTable.has(row.table)) byTable.set(row.table, {total:0, num:0, fmt:0});
+    const tally = byTable.get(row.table);
+    tally.total++;
+    if (row.reason === "number_mismatch") tally.num++;
+    if (row.reason === "format_mismatch") tally.fmt++;
+    present.add(row.reason);
+  }
+  const sorted=[...byTable.keys()].sort((a,b) => {
+    const x=byTable.get(a), y=byTable.get(b);
+    return y.num+y.fmt-x.num-x.fmt || y.total-x.total || a.localeCompare(b);
+  });
+  reason.replaceChildren();
+  if (!extra && [...present].some(key=>mismatch.has(key))) option(reason, "mismatch", "数字和格式未对齐");
+  option(reason, "all", extra ? "全部放宽原因" : "全部保留原因");
+  const displayed = extra ? extraReasons : reasons;
+  for (const key of [...new Set([...Object.keys(displayed),...present])]) {
+    if (present.has(key)) option(reason,key,displayed[key] || key);
+  }
+  table.replaceChildren(); option(table,"","全部语言表");
+  q("summary-title").textContent = extra ? "按表查看宽松额外改写数量" : "按表查看非空保留行数量";
+  q("summary-other").hidden = extra;
+  q("summary-body").replaceChildren();
+  for (const name of sorted) {
+    option(table,name,title(name));
+    const t=byTable.get(name), tr=node("tr");
+    const cell=node("td"), button=node("button", title(name));
+    button.type = "button";
+    button.addEventListener("click", () => {
+      table.value=name; reason.value=!extra && t.num+t.fmt ? "mismatch" : "all"; search.value="";
+      filter(); q("results").scrollIntoView();
+    });
+    cell.append(button); tr.append(cell,node("td",num(t.num)),node("td",num(t.fmt)));
+    if (!extra) tr.append(node("td",num(t.total-t.num-t.fmt)));
+    q("summary-body").append(tr);
+  }
+  q("jp-heading").textContent = extra ? "改写前的日服原文" : "保留的日服原文";
+  q("cn-heading").textContent = extra ? "已写入的中文" : "国服同键原文";
+  filter();
+}
 function filter() {
   const word = search.value.trim().toLowerCase();
   matched = rows.filter(r => (reason.value==="all" || (reason.value==="mismatch" ? mismatch.has(r.reason) : r.reason===reason.value))
@@ -169,7 +188,8 @@ function render() {
   const body=q("body"), fragment=document.createDocumentFragment();
   for (const r of matched.slice(page*limit,(page+1)*limit)) {
     const tr=node("tr"), info=node("td");
-    info.append(node("strong",labels[r.table] || r.table),node("code",r.table),node("span",reasons[r.reason] || r.reason,"reason"),node("code",r.id));
+    const label = (view.value === "relaxed" ? extraReasons : reasons)[r.reason] || r.reason;
+    info.append(node("strong",labels[r.table] || r.table),node("code",r.table),node("span",label,"reason"),node("code",r.id));
     tr.append(info,node("td",r.jp,"original"),node("td",r.cn || (r.reason==="jp_only" ? "国服无此行号" : "国服原文为空"),r.cn ? "original" : "absent"));
     fragment.append(tr);
   }
@@ -181,9 +201,10 @@ function render() {
   q("empty").hidden = matched.length>0;
 }
 reason.addEventListener("change",filter); table.addEventListener("change",filter); search.addEventListener("input",filter);
+view.addEventListener("change",changeView);
 q("prev").addEventListener("click",()=>{if(page>0){page--;render();}});
 q("next").addEventListener("click",()=>{if((page+1)*limit<matched.length){page++;render();}});
-filter();
+changeView();
 """
 
 
@@ -293,17 +314,9 @@ def resource_rows(report, versions=None, ui_values=None):
             for (kind, key, detail), layers in entries.items()]
 
 
-def write_details(stage, output=None):
-    """Write the self-contained HTML for a validated stage and return its path."""
-    stage = Path(stage)
-    report = json.loads((stage / "report.json").read_bytes())
-    plan = json.loads((stage / "plan.json").read_bytes())
-    versions = plan["versions"]["active"]
-    destination = Path(output) if output is not None else stage / FILENAME
-    if destination.suffix.lower() != ".html":
-        raise ValueError("明细报告输出文件须使用 .html 后缀")
+def read_rows(path):
     dataset = []
-    with (stage / "retained-active.jsonl").open(encoding="utf-8") as entries:
+    with path.open(encoding="utf-8") as entries:
         for line in entries:
             row = json.loads(line)
             if (not all(isinstance(row.get(key), str) for key in ("id", "table", "jp", "reason")) or
@@ -311,11 +324,31 @@ def write_details(stage, output=None):
                     (row.get("cn") is not None and not isinstance(row["cn"], str))):
                 raise ValueError("逐行清单的文字或行号格式不正确")
             dataset.append(row)
+    return dataset
+
+
+def write_details(stage, output=None):
+    """Write the self-contained HTML for a validated stage and return its path."""
+    stage = Path(stage)
+    report = json.loads((stage / "report.json").read_bytes())
+    plan = json.loads((stage / "plan.json").read_bytes())
+    mode = plan.get("mode")
+    versions = plan["versions"]["active"]
+    destination = Path(output) if output is not None else stage / FILENAME
+    if destination.suffix.lower() != ".html":
+        raise ValueError("明细报告输出文件须使用 .html 后缀")
+    dataset = read_rows(stage / "retained-active.jsonl")
     actual = Counter(r["reason"] for r in dataset)
     for reason in MISMATCH:
         if actual[reason] != report["active"]["counts"].get(reason, 0):
             raise ValueError("未对齐明细的行数与生成报告不一致")
-    payload = json.dumps({"versions": versions, "labels": TABLE_NAMES, "reasons": REASONS, "rows": dataset,
+    extra = read_rows(stage / "relaxed-active.jsonl") if mode == "relaxed" else []
+    extra_counts = Counter(r["reason"] for r in extra)
+    if mode == "relaxed" and (set(extra_counts).difference(MISMATCH) or
+                              extra_counts != +Counter(report["active"]["relaxed_counts"])):
+        raise ValueError("宽松额外改写明细的行数或原因与生成报告不一致")
+    payload = json.dumps({"mode": mode, "versions": versions, "labels": TABLE_NAMES, "reasons": REASONS,
+                          "rows": dataset, "relaxedRows": extra,
                           "resources": resource_rows(report, versions, staged_ui_values(stage, report, plan))},
                          ensure_ascii=False, separators=(",", ":"))
     # A JSON script element still recognizes </script> in literal JSON. Make
@@ -328,27 +361,35 @@ def write_details(stage, output=None):
             return quote(Path(os.path.relpath(path, destination.parent.resolve())).as_posix(), safe="/.")
         except ValueError:  # On Windows the user can export the HTML to a different drive.
             return escape(path.as_uri(), quote=True)
+    intro = (f"保留日文的非空行共 {len(dataset):,} 条，其中数字差异 {actual['number_mismatch']:,} 条、"
+             f"格式或参数差异 {actual['format_mismatch']:,} 条。")
+    extra_link = ""
+    if mode == "relaxed":
+        intro += (f"宽松模式额外写入中文 {len(extra):,} 条，其中数字差异 {extra_counts['number_mismatch']:,} 条、"
+                  f"格式或参数差异 {extra_counts['format_mismatch']:,} 条。")
+        extra_link = f'<a href="{local_link("relaxed-active.jsonl")}">宽松额外改写清单（JSONL）</a>　'
     doc = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-{digest}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>游戏主表未对齐明细</title><style>{_CSS}</style></head><body><main>
-<header><p id="version" class="muted">热更版本　日服 {escape(str(versions['JP']))}　国服 {escape(str(versions['CN']))}</p>
-<h1>游戏主表未对齐明细</h1><p id="intro"></p>
+<title>游戏主表替换明细</title><style>{_CSS}</style></head><body><main>
+<header><p class="muted">{mode_label(mode)}　·　日服热更 {escape(str(versions['JP']))}　国服热更 {escape(str(versions['CN']))}</p>
+<h1>游戏主表替换明细</h1><p>{intro}</p>
 <p class="muted">每行对应一个资源行号，同一句话可能用于多个技能等级。表名反映数据用途，具体画面可能复用同一条文字。</p>
-<p><a href="{local_link('retained-active.jsonl')}">逐行原始清单（JSONL）</a>　<a href="{local_link('report.json')}">完整构建记录（JSON）</a></p></header>
-<details class="panel"><summary>按表查看数量</summary><div class="tablewrap">
-<table class="summarytable"><thead><tr><th>内容与原始表名</th><th>数字</th><th>格式</th><th>其他保留行</th></tr></thead><tbody id="summary-body"></tbody></table></div></details>
+<p><a href="{local_link('retained-active.jsonl')}">保留日文清单（JSONL）</a>　{extra_link}<a href="{local_link('report.json')}">完整构建记录（JSON）</a></p></header>
+<label class="view-choice"{'' if mode == 'relaxed' else ' hidden'}>查看记录<select id="view"></select></label>
+<details class="panel"><summary id="summary-title">按表查看数量</summary><div class="tablewrap">
+<table class="summarytable"><thead><tr><th>内容与原始表名</th><th>数字差异</th><th>格式差异</th><th id="summary-other">其他保留行</th></tr></thead><tbody id="summary-body"></tbody></table></div></details>
 <details class="panel"><summary>查看静态界面、账号、图片与视频的保留项</summary>
 <p class="muted">此处按键或资源路径定位。地区图片也包含已确认相同的素材和装饰图。图集列表列出构建中保留的字标及当前版本已有的人工核对记录。</p>
 <div class="filters"><label>资源类型<select id="resource-type"></select></label><label>查找资源<input type="search" id="resource-query" placeholder="键、图集名、路径或保留原因"></label></div>
 <p id="resource-count" role="status"></p><div class="tablewrap"><table class="rows"><thead><tr><th>资源类型 / 层</th><th>键或资源名称</th><th>构建记录</th></tr></thead><tbody id="resource-body"></tbody></table></div></details>
 <section class="panel" id="results" aria-label="逐行对照"><div class="filters">
-<label>保留原因<select id="reason"></select></label><label>语言表<select id="table"></select></label>
+<label>原因<select id="reason"></select></label><label>语言表<select id="table"></select></label>
 <label>搜索<input id="query" type="search" placeholder="日文、中文、表名或完整行号"></label></div>
 <div class="pages"><span id="state" role="status"></span><div><button id="prev" type="button">上一页</button><button id="next" type="button">下一页</button></div></div>
-<div class="tablewrap"><table class="rows"><thead><tr><th>语言表 / 原因 / 行号</th><th>保留的日服原文</th><th>国服同键原文</th></tr></thead><tbody id="body"></tbody></table></div>
+<div class="tablewrap"><table class="rows"><thead><tr><th>语言表 / 原因 / 行号</th><th id="jp-heading">日服原文</th><th id="cn-heading">国服同键原文</th></tr></thead><tbody id="body"></tbody></table></div>
 <p id="empty" class="empty" hidden>没有符合条件的行，可更换表或搜索词。</p></section>
-<noscript>此报表需要启用 JavaScript。可用文本编辑器打开同版本补丁目录内的 retained-active.jsonl 读取原始记录。</noscript>
+<noscript>启用 JavaScript 后可以筛选。也可以用文本编辑器读取上方链接的逐行清单。</noscript>
 </main><script type="application/json" id="data">{payload}</script><script>{_JS}</script></body></html>"""
     encoded = doc.encode("utf-8")
     if not destination.is_file() or destination.read_bytes() != encoded:
