@@ -264,24 +264,44 @@ def main(argv=None):
     cli = argparse.ArgumentParser(description="从本地国服或导入的国服资源包生成、安装和还原日服汉化。")
     cli.add_argument("action", choices=["plan", "apply", "restore", "inventory", "status", "details",
                                        "prepare-update", "finish-update", "recover-update", "check-online", "guarded-start", "play",
-                                       "export-pack", "import-pack", "download-pack"])
+                                       "export-pack", "import-pack", "download-pack", "compare-pack"])
     for region, default in DEFAULTS.items():
         cli.add_argument("--" + region.lower(), type=Path, default=default)
     cli.add_argument("--state", type=Path, default=PROJECT / "local-state")
     cli.add_argument("--cache", type=Path, default=PROJECT / "local-data")
     cli.add_argument("--source", choices=("local", "pack"), default="local", help="翻译来源：本地国服 local 或已导入资源包 pack")
     cli.add_argument("--pack", type=Path, help="导入的 cn-resources.json（分卷应在同目录）")
-    cli.add_argument("--output", type=Path, help="导出国服资源包的目标目录")
+    cli.add_argument("--output", type=Path, help="导出或下载完整资源包的目标目录")
+    cli.add_argument("--base", type=Path, help="对比或增量导出所使用的旧版 cn-resources.json")
+    cli.add_argument("--complete-export", action="store_true", help="沿用旧包分卷布局，写出可独立分发的全部分卷")
+    cli.add_argument("--strategy", choices=("incremental", "full"), default="incremental", help="按需下载或重新下载完整包")
+    cli.add_argument("--preview", action="store_true", help="只计算在线资源的更新量")
     cli.add_argument("--stage", type=Path, help="使用已经生成的完整补丁目录")
     cli.add_argument("--mode", choices=gameplay.MODES, help="主表文本替换条件：cautious 谨慎（默认），relaxed 宽松")
     cli.add_argument("--launcher", type=Path, help="日服官方启动器路径（查更启动和汉化游玩使用）")
     args = cli.parse_args(argv)
     pack_store = args.cache.resolve() / "cn-packs"
-    if args.action == "export-pack":
-        from cn_pack import export_pack
+    if args.action in ("export-pack", "compare-pack"):
+        from cn_pack import compare_packs, export_pack, read_index
+        if args.action == "compare-pack" and (not args.base or not args.pack):
+            cli.error("比较需要 --base 旧索引 和 --pack 新索引")
+        base = read_index(args.base) if args.base else None
+        if args.action == "compare-pack":
+            stats = compare_packs(base, args.pack)
+            print("资源差异：" + json.dumps(stats, ensure_ascii=False))
+            _pack_stats(stats["full_bytes"], stats["download_bytes"], stats["reused_bytes"])
+            return
         if not args.output:
             cli.error("导出需要 --output 指定目标目录")
-        result = export_pack(data_dir(args.cn, "CN"), args.output)
+        kwargs = {"base": args.base, "delta_only": not args.complete_export} if base is not None else {}
+        result = export_pack(data_dir(args.cn, "CN"), args.output, **kwargs)
+        if base is None:
+            total = sum(part["size"] for part in read_index(result)["parts"])
+            _pack_stats(total, total, 0)
+        else:
+            stats = compare_packs(base, result)
+            _pack_stats(stats["full_bytes"], stats["full_bytes"] if args.complete_export else stats["download_bytes"],
+                        0 if args.complete_export else stats["reused_bytes"])
         print(f"国服资源包已导出：{result}")
         return
     if args.action == "import-pack":
@@ -293,7 +313,8 @@ def main(argv=None):
         return
     if args.action == "download-pack":
         from pack_download import update_pack
-        result = update_pack(pack_store)
+        result = update_pack(pack_store, strategy=args.strategy, preview=args.preview, output=args.output)
+        _pack_stats(result["total_bytes"], result["new_bytes"], result["reused_bytes"])
         print("国服资源包更新结果：" + json.dumps(result, ensure_ascii=False, default=str))
         return
     mode = args.mode or "cautious"
@@ -418,6 +439,11 @@ def main(argv=None):
             print("已打开日服官方启动器，可进入游戏。")
     else:
         print("预览完成，未写入游戏。")
+
+
+def _pack_stats(total, new, reused):
+    print("资源分卷统计：" + json.dumps({"total_bytes": total, "new_bytes": new, "reused_bytes": reused},
+                                       ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":

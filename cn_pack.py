@@ -1,6 +1,5 @@
 """Export and atomically activate a versioned, data-only Chinese resource pack."""
 
-from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -84,6 +83,11 @@ def _checked_index(raw):
                  and isinstance(blocks, list) and len(blocks) == (size + CHUNK - 1) // CHUNK
                  and all(type(i) is int and 0 <= i < len(parts) for i in blocks)
                  and blocks == sorted(blocks), "资源文件记录重复或长度、分卷编号无效")
+        if "chunks_sha256" in row:
+            hashes = row["chunks_sha256"]
+            _require(isinstance(hashes, list) and len(hashes) == len(blocks)
+                     and all(isinstance(h, str) and HASH.fullmatch(h) for h in hashes),
+                     "资源文件片段 SHA-256 无效")
         seen.add(name)
         referenced.update(blocks)
         total += size
@@ -105,86 +109,243 @@ def _member(row, number):
     return f"{number:04d}/{row['path']}"
 
 
-def _write_parts(root, sources, work):
-    parts, files, stamps = [], [], {}
-    volume_bytes = 0
-    with ExitStack() as archives:
-        archive = None
-
-        def finish():
-            archives.close()
-            current = work / "volume.tmp"
-            actual = digest(current)
-            name = f"cn-resources-{actual}.zip"
-            size = current.stat().st_size
-            _require(size <= MAX_PART, "压缩分卷超出支持的容量")
-            current.rename(work / name)
-            parts.append({"name": name, "size": size, "sha256": actual})
-
-        for name, expected in sorted(sources.items()):
-            _require(_allowed(name), f"导出器拒绝非资源路径：{name}")
-            path = local_path(root, name)
-            stamp = stamps[name] = _stamp(path)
-            size = stamp[0]
-            _require(size > 0 and expected.get("size", size) == size, f"资源文件大小不符：{name}")
-            row = {"path": name, "size": size, "parts": []}
-            h, crc = hashlib.sha256(), 0
-            with path.open("rb") as src:
-                for pos in range(0, size, CHUNK):
-                    length = min(CHUNK, size - pos)
-                    if archive is not None and volume_bytes + length > VOLUME_TARGET:
-                        finish()
-                        archive = None
-                    if archive is None:
-                        archive = archives.enter_context(zipfile.ZipFile(work / "volume.tmp", "w"))
-                        volume_bytes = 0
-                    row["parts"].append(len(parts))
-                    info = zipfile.ZipInfo(_member(row, pos // CHUNK))
-                    info.compress_type = zipfile.ZIP_DEFLATED
-                    info._compresslevel = 1
-                    info.create_system = 3
-                    info.external_attr = 0o100644 << 16
-                    with archive.open(info, "w") as out:
-                        remaining = length
-                        while remaining:
-                            data = src.read(min(BLOCK, remaining))
-                            _require(data, f"国服文件在导出时缩短：{name}")
-                            out.write(data)
-                            h.update(data)
-                            crc = zlib.crc32(data, crc)
-                            remaining -= len(data)
-                    volume_bytes += length
-                _require(not src.read(1), f"国服文件在导出时增长：{name}")
-            row["sha256"] = h.hexdigest()
-            _require(expected.get("sha256", row["sha256"]) == row["sha256"]
-                     and expected.get("crc", crc) == crc, f"文件内容与国服清单不符：{name}")
-            files.append(row)
-        if archive is not None:
-            finish()
-    _require(all(_stamp(local_path(root, k)) == v for k, v in stamps.items()),
-             "国服文件在导出时发生变化，请等待热更完成后重试")
-    return parts, files
+class MissingParts(FileNotFoundError):
+    def __init__(self, index, parts):
+        self.parts = sorted(set(parts))
+        names = "、".join(index["parts"][i]["name"] for i in self.parts)
+        super().__init__("缺少可用的资源包分卷，请先导入基础版本、下载缺少的分卷或选择完整下载：" + names)
 
 
-def export_pack(cn, destination):
-    """Publish content-addressed parts first and replace the selected directory's index last."""
+def _index(value):
+    return _checked_index(_json(value)) if isinstance(value, dict) else read_index(value)
+
+
+def _length(row, number):
+    return min(CHUNK, row["size"] - number * CHUNK)
+
+
+def _copy_chunk(source, number, length, consume):
+    source.seek(number * CHUNK)
+    while length:
+        data = source.read(min(BLOCK, length))
+        _require(data, "国服资源片段长度不足")
+        consume(data)
+        length -= len(data)
+
+
+def _file_hashes(path, size, *, chunk_hashes, with_crc=False):
+    full, hashes, crc = hashlib.sha256(), [], 0
+    with path.open("rb") as source:
+        for offset in range(0, size, CHUNK):
+            fragment = hashlib.sha256() if chunk_hashes else None
+            remaining = min(CHUNK, size - offset)
+            while remaining:
+                data = source.read(min(BLOCK, remaining))
+                _require(data, f"国服资源长度不符：{path.name}")
+                full.update(data)
+                if fragment is not None:
+                    fragment.update(data)
+                if with_crc:
+                    crc = zlib.crc32(data, crc)
+                remaining -= len(data)
+            if fragment is not None:
+                hashes.append(fragment.hexdigest())
+        _require(not source.read(1), f"国服资源长度不符：{path.name}")
+    return full.hexdigest(), hashes, crc
+
+
+def _scan_sources(root, sources):
+    files, stamps = [], {}
+    for name, expected in sorted(sources.items()):
+        _require(_allowed(name), f"导出器拒绝非资源路径：{name}")
+        path = local_path(root, name)
+        stamp = stamps[name] = _stamp(path)
+        size = stamp[0]
+        _require(size > 0 and expected.get("size", size) == size, f"资源文件大小不符：{name}")
+        sha, hashes, crc = _file_hashes(path, size, chunk_hashes=size > CHUNK, with_crc="crc" in expected)
+        _require(expected.get("sha256", sha) == sha and expected.get("crc", crc) == crc,
+                 f"文件内容与国服清单不符：{name}")
+        row = {"path": name, "size": size, "sha256": sha, "parts": []}
+        if hashes:
+            row["chunks_sha256"] = hashes
+        files.append(row)
+    return files, stamps
+
+
+def _chunk_hash(row, number):
+    if row["size"] <= CHUNK:
+        return row["sha256"]
+    hashes = row.get("chunks_sha256")
+    return hashes[number] if hashes else None
+
+
+def _matches(base, files):
+    """Map each reusable target fragment to a source file at the same fragment offset."""
+    whole, chunks, result = {}, {}, {}
+    for row in base["files"]:
+        whole.setdefault((row["size"], row["sha256"]), row)
+        for i in range(len(row["parts"])):
+            sha = _chunk_hash(row, i)
+            if sha:
+                chunks.setdefault((i, _length(row, i), sha), row)
+    for row in files:
+        source = whole.get((row["size"], row["sha256"]))
+        for number in range((row["size"] + CHUNK - 1) // CHUNK):
+            other = source or chunks.get((number, _length(row, number), _chunk_hash(row, number)))
+            if other:
+                result[row["path"], number] = other
+    return result
+
+
+def _groups(files, base):
+    groups, used = [], set()
+    by_path = {r["path"]: r for r in files}
+    if base:
+        for members in _expected_members(base):
+            group = []
+            for old, i, _ in members.values():
+                row = by_path.get(old["path"])
+                if row and row["sha256"] == old["sha256"] and row["size"] == old["size"]:
+                    group.append((row, i))
+                    used.add(row["path"])
+            if group:
+                groups.append(group)
+    matches = _matches(base, files) if base else {}
+    group, length, previous_kind = [], 0, None
+    for row in files:
+        if row["path"] in used:
+            continue
+        for i in range((row["size"] + CHUNK - 1) // CHUNK):
+            n = _length(row, i)
+            # Separate locally recoverable content from new bytes. Keep each revised file
+            # isolated so its later replacements cannot force neighbors into another ZIP.
+            kind = (row["path"], (row["path"], i) in matches) if base else None
+            if group and (length + n > VOLUME_TARGET or kind != previous_kind):
+                groups.append(group)
+                group, length = [], 0
+            group.append((row, i))
+            length += n
+            previous_kind = kind
+    if group:
+        groups.append(group)
+    return groups
+
+
+def _archive(path, rows):
+    with zipfile.ZipFile(path, "w") as archive:
+        for row, number, source in rows:
+            info = zipfile.ZipInfo(_member(row, number))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info._compresslevel = 1
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            with source.open("rb") as inp, archive.open(info, "w") as out:
+                _copy_chunk(inp, number, _length(row, number), out.write)
+
+
+def materialize_part(index, partno, rows, destination):
+    """Rebuild a deterministic volume from checked file fragments; only publish an exact match."""
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix=".azp-volume-", dir=destination.parent) as temp:
+            test = Path(temp) / "volume.zip"
+            _archive(test, rows)
+            part = index["parts"][partno]
+            if test.stat().st_size != part["size"] or digest(test) != part["sha256"]:
+                return False
+            os.replace(test, destination)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _reused_volumes(index, matches):
+    result = {}
+    for n, group in enumerate(_expected_members(index)):
+        if all((row["path"], i) in matches for row, i, _ in group.values()):
+            result[n] = [(row, i, matches[row["path"], i]) for row, i, _ in group.values()]
+    return result
+
+
+def compare_packs(base_index, target_index):
+    base, target = _index(base_index), _index(target_index)
+    reused = _reused_volumes(target, _matches(base, target["files"]))
+    previous = {r["path"]: r["sha256"] for r in base["files"]}
+    current = {r["path"]: r["sha256"] for r in target["files"]}
+    full = sum(p["size"] for p in target["parts"])
+    saved = sum(target["parts"][i]["size"] for i in reused)
+    return {"full_bytes": full, "download_bytes": full - saved, "reused_bytes": saved,
+            "parts": len(target["parts"]), "download_parts": len(target["parts"]) - len(reused),
+            "reused_parts": len(reused), "added_files": len(current.keys() - previous.keys()),
+            "changed_files": sum(previous[p] != current[p] for p in previous.keys() & current.keys()),
+            "removed_files": len(previous.keys() - current.keys())}
+
+
+def export_pack(cn, destination, *, base=None, delta_only=None):
+    """Write a complete target index, optionally shipping only volumes a baseline lacks."""
     root = data_dir(Path(cn), "CN")
     destination = Path(destination).resolve()
     _require(not destination.is_relative_to(root.parent), "请将国服资源包导出到客户端目录之外")
+    baseline = _index(base) if base is not None else None
+    sparse = baseline is not None if delta_only is None else delta_only
+    _require(not sparse or baseline, "导出增量需要指定基础资源包索引")
     root, version, sources, manifests = select_files(root)
     destination.mkdir(parents=True, exist_ok=True)
-    print(f"正在打包国服 {version} 的 {len(sources)} 个文件…", flush=True)
+    print(f"正在校验并打包国服 {version} 的 {len(sources)} 个文件…", flush=True)
     with tempfile.TemporaryDirectory(prefix=".azp-export-", dir=destination) as temp:
         work = Path(temp)
-        parts, files = _write_parts(root, sources, work)
-        index = _json({"schema": 1, "region": "CN", "version": version, "parts": parts, "files": files})
-        _require(len(index) <= MAX_INDEX, "资源包索引超出容量限制")
-        _checked_index(index)
-        _require(manifests == catalog_hashes(root, "CN"), "国服清单在导出时发生变化，请重试")
-        for p in parts:
-            os.replace(work / p["name"], destination / p["name"])
+        files, stamps = _scan_sources(root, sources)
+        groups = _groups(files, baseline)
+        matches = _matches(baseline, files) if sparse else {}
+        # An unchanged baseline group has the same ZIP metadata, member names, ordering
+        # and contents. Its identity is known without recompressing the original bytes.
+        signatures = {}
+        if baseline:
+            for part, members in zip(baseline["parts"], _expected_members(baseline)):
+                signature = tuple((r["path"], i, r["sha256"]) for r, i, _ in members.values())
+                signatures[signature] = part
+        parts, send = [], []
+        for n, group in enumerate(groups):
+            for row, number in group:
+                _require(len(row["parts"]) == number, "导出分卷顺序不正确")
+                row["parts"].append(n)
+            signature = tuple((r["path"], i, r["sha256"]) for r, i in group)
+            known = signatures.get(signature)
+            required = not sparse or any((r["path"], i) not in matches for r, i in group)
+            if known and not required:
+                parts.append(known)
+                continue
+            path = work / "volume.tmp"
+            _archive(path, ((r, i, local_path(root, r["path"])) for r, i in group))
+            sha = digest(path)
+            name = f"cn-resources-{sha}.zip"
+            size = path.stat().st_size
+            _require(size <= MAX_PART, "压缩分卷超出支持的容量")
+            parts.append({"name": name, "size": size, "sha256": sha})
+            if required:
+                path.rename(work / name)
+                send.append(name)
+            else:
+                path.unlink()
+        obj = {"schema": 1, "region": "CN", "version": version, "parts": parts, "files": files}
+        unchanged = baseline and baseline.get("version") == version and parts == baseline["parts"] and (
+            [{k: r[k] for k in ("path", "size", "parts", "sha256")} for r in files]
+            == [{k: r[k] for k in ("path", "size", "parts", "sha256")} for r in baseline["files"]])
+        if unchanged:
+            raw = _json(baseline) if isinstance(base, dict) else _read(base, MAX_INDEX)
+            _require(_checked_index(raw) == baseline, "基础索引在导出期间已改变")
+        else:
+            raw = _json(obj)
+        _require(len(raw) <= MAX_INDEX, "资源包索引超出容量限制")
+        _checked_index(raw)
+        _require(manifests == catalog_hashes(root, "CN")
+                 and all(_stamp(local_path(root, k)) == v for k, v in stamps.items()),
+                 "国服文件或清单在导出时发生变化，请等待热更完成后重试")
+        for name in send:
+            os.replace(work / name, destination / name)
         result = destination / INDEX_NAME
-        atomic_write(result, index)
+        atomic_write(result, raw)
     return result
 
 
@@ -197,8 +358,68 @@ def _expected_members(index):
     return volumes
 
 
-def _extract(index, folder, root):
-    for part, wanted in zip(index["parts"], _expected_members(index)):
+def _available(active, index, requested):
+    if not active or not requested:
+        return {}
+    _, root, old = active
+    matches = _reused_volumes(index, _matches(old, index["files"]))
+    verified = {}
+    whole, chunks = {}, {}
+    for n, rows in matches.items():
+        if n not in requested:
+            continue
+        candidates = []
+        for row, i, source in rows:
+            try:
+                path = local_path(root, source["path"])
+                if path.stat().st_size != source["size"]:
+                    break
+                sha = _chunk_hash(row, i)
+                if sha and row["size"] > CHUNK:
+                    key = (path, i, _length(row, i))
+                    if key not in chunks:
+                        hasher = hashlib.sha256()
+                        with path.open("rb") as reader:
+                            _copy_chunk(reader, i, key[2], hasher.update)
+                        chunks[key] = hasher.hexdigest()
+                    if chunks[key] != sha:
+                        break
+                else:
+                    if path not in whole:
+                        whole[path] = digest(path)
+                    if whole[path] != source["sha256"]:
+                        break
+            except (OSError, ValueError):
+                break
+            candidates.append((row, i, path))
+        else:
+            verified[n] = candidates
+    return verified
+
+
+def reusable_parts(store, index):
+    target = _index(index)
+    try:
+        active = _current(Path(store).resolve())
+    except (OSError, ValueError):
+        active = None
+    return (active[1] if active else None), _available(active, target, set(range(len(target["parts"]))))
+
+
+def _extract(index, folder, root, active):
+    missing = {i for i, p in enumerate(index["parts"]) if not (folder / p["name"]).exists()}
+    available = _available(active, index, missing)
+    if missing - available.keys():
+        raise MissingParts(index, missing - available.keys())
+    for n, (part, wanted) in enumerate(zip(index["parts"], _expected_members(index))):
+        if n in available:
+            for row, number, old in available[n]:
+                target = root / row["path"]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with old.open("rb") as inp, target.open("ab" if number else "xb") as out:
+                    _require(out.tell() == number * CHUNK, "分卷写入顺序不正确")
+                    _copy_chunk(inp, number, _length(row, number), out.write)
+            continue
         path = local_path(folder, part["name"])
         _require(path.stat().st_size == part["size"], f"资源包分卷大小不符：{part['name']}")
         # Check and unpack the same open file. Bound the central directory before zipfile parses it.
@@ -231,7 +452,14 @@ def _extract(index, folder, root):
 def _verify(root, index):
     for row in index["files"]:
         p = local_path(root, row["path"])
-        _require(p.stat().st_size == row["size"] and digest(p) == row["sha256"], f"国服资源 SHA-256 不符：{row['path']}")
+        error = f"国服资源 SHA-256 不符：{row['path']}"
+        _require(p.stat().st_size == row["size"], error)
+        if "chunks_sha256" in row:
+            sha, hashes, _ = _file_hashes(p, row["size"], chunk_hashes=True)
+            _require(hashes == row["chunks_sha256"], f"{error}（分块校验失败）")
+        else:
+            sha = digest(p)
+        _require(sha == row["sha256"], error)
     expected = {row["path"] for row in index["files"]}
     for directory, dirs, files in os.walk(root):
         base = Path(directory)
@@ -324,7 +552,7 @@ def import_pack(index_path, store, *, expected_active=_ANY_ACTIVE):
             root = staged / DATA_NAMES["CN"]
             root.mkdir(parents=True)
             try:
-                _extract(index, source.parent, root)
+                _extract(index, source.parent, root, old)
             except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
                 raise ValueError("国服资源压缩数据无效，请重新取得完整分卷") from exc
             _verify(root, index)

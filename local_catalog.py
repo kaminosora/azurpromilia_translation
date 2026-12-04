@@ -62,7 +62,8 @@ def _library(*, offline=False):
 
 def reader_command(script, params, *, offline=False):
     """Run an internal PowerShell snippet with the public assembly loaded and $p arguments."""
-    pwsh = shutil.which("pwsh")
+    bundled = ROOT / "runtime" / "pwsh" / "pwsh.exe"
+    pwsh = str(bundled) if bundled.is_file() else shutil.which("pwsh")
     if not pwsh:
         candidates = (Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "PowerShell/7/pwsh.exe",
                       Path.home() / "AppData/Local/Microsoft/WindowsApps/pwsh.exe")

@@ -77,6 +77,8 @@ class UpdateTests(unittest.TestCase):
         patch.object(net.cn_pack, "active_info", side_effect=lambda store: self.active).start()
         patch.object(net.cn_pack, "active_root", side_effect=self.check_active).start()
         patch.object(net.cn_pack, "import_pack", side_effect=self.install).start()
+        self.reusable = patch.object(net.cn_pack, "reusable_parts", create=True, return_value=(None, {})).start()
+        self.local_chunks = {}
 
     def check_active(self, store, verify):
         self.assertTrue(verify)
@@ -87,8 +89,15 @@ class UpdateTests(unittest.TestCase):
         data = json.loads(index.read_bytes())
         if expected_active != (self.active["id"] if self.active else None):
             raise ValueError("下载期间已切换")
-        for part in data["parts"]:
-            self.assertEqual(sha((index.parent / part["name"]).read_bytes()), part["sha256"])
+        for number, part in enumerate(data["parts"]):
+            item = index.parent / part["name"]
+            if item.is_file():
+                payload = item.read_bytes()
+            elif number in self.local_chunks:
+                payload = self.local_chunks[number]
+            else:
+                raise net.cn_pack.MissingParts(data, [number])
+            self.assertEqual(sha(payload), part["sha256"])
         self.active = {"id": sha(index.read_bytes()), "version": data["version"]}
         self.installs += 1
         self.damaged = False
@@ -148,6 +157,46 @@ class UpdateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "下载期间已切换"):
             net.update_pack(self.store)
         self.assertEqual(self.active, concurrent)
+
+    def test_incremental_preview_and_update_from_manual_import(self):
+        self.active = {"id": "a" * 64, "version": "8"}
+        self.reusable.return_value = (self.store / "old", {0: ["reusable A"]})
+        self.local_chunks[0] = b"part A"
+        preview = net.update_pack(self.store, preview=True)
+        self.assertEqual(preview["action"], "preview")
+        self.assertEqual((preview["total_bytes"], preview["new_bytes"], preview["reused_bytes"]), (12, 6, 6))
+        self.assertEqual(preview["missing_parts"], [self.remote.assets[1]["name"]])
+        self.assertEqual(self.remote.downloads, [3])
+        self.assertEqual(self.installs, 0)
+        result = net.update_pack(self.store)
+        self.assertEqual(result["new_parts"], 1)
+        self.assertEqual(self.remote.downloads, [3, 3, 2])
+        self.assertEqual(self.installs, 1)
+
+    def test_full_always_downloads_a_complete_portable_folder(self):
+        net.update_pack(self.store)
+        self.remote.downloads.clear()
+        folder = self.store.parent / "share"
+        result = net.update_pack(self.store, strategy="full", output=folder, preview=True)
+        self.assertEqual((result["new_parts"], result["new_bytes"], result["reused_bytes"]), (2, 12, 0))
+        self.assertFalse(folder.exists())
+        result = net.update_pack(self.store, strategy="full", output=folder)
+        self.assertTrue(result["activated"])
+        self.assertEqual(Path(result["index_path"]), folder / net.INDEX_NAME)
+        self.assertEqual(self.remote.downloads, [3, 3, 1, 2])
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted(a["name"] for a in self.remote.assets))
+        self.remote.publish(9, [b"older"])
+        result = net.update_pack(self.store, strategy="full")
+        self.assertEqual((result["action"], result["activated"]), ("saved", False))
+        self.assertEqual(self.active["version"], "10")
+        self.assertEqual(json.loads(Path(result["index_path"]).read_bytes())["version"], "9")
+
+    def test_failed_reconstruction_updates_download_statistics(self):
+        self.active = {"id": "a" * 64, "version": "8"}
+        self.reusable.return_value = (self.store / "old", {0: ["local"]})
+        result = net.update_pack(self.store)
+        self.assertEqual(result["new_parts"], 2)
+        self.assertEqual(self.remote.downloads, [3, 2, 1])
 
 
 class TransferTests(unittest.TestCase):

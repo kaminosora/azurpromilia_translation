@@ -193,26 +193,53 @@ def _download(client, asset, destination):
         return
 
 
-def _cache_volume(client, asset, cache, position, count):
+def _ordinary_file(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & 1024):
+        raise ValueError(f"下载目标含不受支持的文件或链接：{path.name}")
+    return True
+
+
+def _cached_volume(cache, asset):
     dest = cache / asset["name"]
+    return (_ordinary_file(dest) and dest.stat().st_size == asset["size"]
+            and digest(dest) == asset["digest"][7:])
+
+
+def _fetch_volume(client, asset, folder, position, count):
+    dest = folder / asset["name"]
     partial = dest.with_suffix(".zip.part")
-    for path in (dest, partial):
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            continue
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                or getattr(info, "st_file_attributes", 0) & 1024):
-            raise ValueError("资源下载缓存含不受支持的文件或链接。")
-    if dest.is_file() and dest.stat().st_size == asset["size"] and digest(dest) == asset["digest"][7:]:
-        print(f"复用本地已校验分卷 {position}/{count}。", flush=True)
-        return
+    _ordinary_file(dest)
+    _ordinary_file(partial)
     print(f"正在下载资源分卷 {position}/{count}（{asset['size'] / CHUNK:.1f} MiB）…", flush=True)
     _download(client, asset, partial)
     os.replace(partial, dest)
 
 
-def update_pack(store):
+def _stats(parts, missing):
+    total = sum(p["size"] for p in parts)
+    needed = sum(parts[i]["size"] for i in missing)
+    return {"total_parts": len(parts), "new_parts": len(missing), "reused_parts": len(parts) - len(missing),
+            "total_bytes": total, "new_bytes": needed, "reused_bytes": total - needed,
+            "missing_parts": [parts[i]["name"] for i in sorted(missing)]}
+
+
+def _describe(stats):
+    print(f"共 {stats['total_parts']} 个分卷，需联网 {stats['new_parts']} 个（{stats['new_bytes'] / CHUNK:.1f} MiB），"
+          f"可省 {stats['reused_bytes'] / CHUNK:.1f} MiB。断点续传按剩余长度下载。", flush=True)
+    for name in stats["missing_parts"]:
+        print(f"待下载分卷：{name}", flush=True)
+
+
+def update_pack(store, *, strategy="incremental", preview=False, output=None):
+    if strategy not in ("incremental", "full"):
+        raise ValueError("下载方式须为 incremental 或 full。")
+    if output is not None and strategy != "full":
+        raise ValueError("选择完整下载后可指定分享包保存目录。")
     store = Path(store).resolve()
     store.parent.mkdir(parents=True, exist_ok=True)
     with exclusive(store / "network-lock"), tempfile.TemporaryDirectory(prefix="cn-download-", dir=store.parent) as work:
@@ -233,17 +260,25 @@ def update_pack(store):
             current = cn_pack.active_info(store)
         except (ValueError, OSError):
             current = None
-        if current and (current["id"] == pack_id or int(current["version"]) > int(data["version"])):
+        local_version = current["version"] if current else None
+        info = {"release": tag, "version": data["version"], "id": pack_id, "strategy": strategy,
+                "remote_version": data["version"], "previous_version": local_version}
+        print(f"GitHub 国服资源版本 {data['version']}，当前导入版本 {local_version or '无'}。", flush=True)
+        newer = bool(current and int(current["version"]) > int(data["version"]))
+        if current and (current["id"] == pack_id or newer) and strategy == "incremental":
             try:
                 cn_pack.active_root(store, verify=True)
             except (ValueError, OSError):
-                if current["id"] != pack_id:
+                if newer:
                     raise ValueError("本地较新资源包校验失败。请重新导入该版本的资源包，或手动导入希望使用的版本。") from None
                 print("本地资源包未通过完整性核对，将重新下载或从已校验分卷修复。", flush=True)
             else:
                 status = "up_to_date" if current["id"] == pack_id else "local_newer"
-                print(f"当前资源包已校验，版本 {current['version']}。", flush=True)
-                return {"action": status, "release": tag, "version": current["version"], "id": current["id"]}
+                print(f"当前资源包已校验，版本 {current['version']}，无需下载分卷。", flush=True)
+                stats = _stats(data["parts"], set())
+                _describe(stats)
+                return {**info, **stats, "action": "preview" if preview else status,
+                        "version": current["version"], "id": current["id"]}
         _ensure_listed(client, release, {part["name"] for part in data["parts"]})
         assets = []
         for part in data["parts"]:
@@ -254,16 +289,57 @@ def update_pack(store):
         cache = store / "github-cache"
         cache.mkdir(exist_ok=True)
         local_path(store, cache.name)
-        for i, asset in enumerate(assets, 1):
-            _cache_volume(client, asset, cache, i, len(assets))
-        cached_index = cache / INDEX_NAME
-        atomic_write(cached_index, index.read_bytes())
-        cn_pack.import_pack(cached_index, store, expected_active=current["id"] if current else None)
-        current_names = {asset["name"] for asset in assets}
-        for path in cache.iterdir():
-            if re.fullmatch(r"cn-resources-[a-f0-9]{64}\.zip(?:\.part)?", path.name) and path.name not in current_names:
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
-        return {"action": "downloaded", "release": tag, "version": data["version"], "id": pack_id}
+        missing = set(range(len(assets)))
+        candidates = {}
+        if strategy == "incremental":
+            folder = cache
+            missing = {i for i in missing if not _cached_volume(cache, assets[i])}
+            if current and missing:
+                _, candidates = cn_pack.reusable_parts(store, data)
+        else:
+            folder = (Path(output).expanduser().resolve() if output is not None
+                      else store.parent / "下载的国服资源包" / f"{data['version']}-{pack_id[:12]}")
+            if folder.is_relative_to(store) and folder != cache:
+                raise ValueError("完整包保存目录须位于受管理资源库之外。")
+        missing_from_server = missing - candidates.keys()
+        stats = _stats(data["parts"], missing_from_server)
+        _describe(stats)
+        if preview:
+            return {**info, **stats, "action": "preview"}
+        folder.mkdir(parents=True, exist_ok=True)
+        # A cached ZIP that failed SHA-256 must not shadow verified local donor
+        # chunks. The importer can copy these chunks directly without recompressing.
+        for i in missing - missing_from_server:
+            (cache / assets[i]["name"]).unlink(missing_ok=True)
+        for i in sorted(missing_from_server):
+            _fetch_volume(client, assets[i], folder, i + 1, len(assets))
+        final_index = folder / INDEX_NAME
+        _ordinary_file(final_index)
+        atomic_write(final_index, index.read_bytes())
+        if newer:
+            print(f"完整包已保存，本机较新版本 {current['version']} 继续使用。", flush=True)
+        else:
+            expected = current["id"] if current else None
+            try:
+                cn_pack.import_pack(final_index, store, expected_active=expected)
+            except cn_pack.MissingParts as error:
+                recover = set(error.parts)
+                if strategy != "incremental" or not recover or not recover <= set(range(len(assets))) - missing_from_server:
+                    raise
+                print(f"导入时有 {len(recover)} 个分卷的本机数据不再可用，正在补下载。", flush=True)
+                for i in sorted(recover):
+                    _fetch_volume(client, assets[i], folder, i + 1, len(assets))
+                missing_from_server.update(recover)
+                cn_pack.import_pack(final_index, store, expected_active=expected)
+        if folder == cache:
+            current_names = {a["name"] for a in assets}
+            for path in cache.iterdir():
+                if re.fullmatch(r"cn-resources-[a-f0-9]{64}\.zip(?:\.part)?", path.name) and path.name not in current_names:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+        if strategy == "full":
+            print(f"完整资源包已保存：{final_index}", flush=True)
+        return {**info, **_stats(data["parts"], missing_from_server), "action": "saved" if newer else "downloaded",
+                "index_path": str(final_index) if strategy == "full" else None, "activated": not newer}

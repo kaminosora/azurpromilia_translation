@@ -26,11 +26,28 @@ def command(action, settings):
         argv.extend(["--mode", settings.get("mode", "cautious")])
     if action in NEEDS_BOTH:
         argv.extend(["--source", settings.get("source", "local")])
-    if action in ("import-pack", "export-pack"):
-        key = "pack" if action == "import-pack" else "output"
+    keys = []
+    if action == "download-pack":
+        strategy = settings.get("strategy", "incremental")
+        if strategy not in ("incremental", "full"):
+            raise ValueError("请选择按需更新或下载完整包。")
+        argv.extend(["--strategy", strategy])
+        if settings.get("preview"):
+            argv.append("--preview")
+        elif settings.get("output"):
+            keys.append("output")
+    elif action == "export-pack":
+        if settings.get("base"):
+            keys.append("base")
+        keys.append("output")
+    elif action == "compare-pack":
+        keys.extend(("base", "pack"))
+    elif action == "import-pack":
+        keys.append("pack")
+    for key in keys:
         path = Path(settings.get(key, ""))
         if not path.is_absolute():
-            raise ValueError("请选择资源包索引文件。" if key == "pack" else "请选择导出文件夹。")
+            raise ValueError("请选择资源包文件夹。" if key == "output" else "请选择资源包索引文件。")
         argv.extend(["--" + key, str(path)])
     return argv
 

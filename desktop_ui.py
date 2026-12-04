@@ -33,7 +33,10 @@ TOOLS = (
     ("recover-update", "意外热更后恢复"),
 )
 NAMES = dict(TOOLS, **{"guarded-start": "还原并启动查更", "play": "替换并启动游玩",
-                       "download-pack": "下载 / 更新", "import-pack": "导入资源包", "export-pack": "导出资源包"})
+                       "download-pack": "下载 / 更新", "download-full": "下载完整包", "download-preview": "查看下载量",
+                       "import-pack": "导入资源包", "compare-pack": "比较两个索引",
+                       "export-pack": "导出完整包", "export-delta": "导出增量包"})
+PACK_COMMANDS = {"download-full": "download-pack", "download-preview": "download-pack", "export-delta": "export-pack"}
 PATHS = (("cn", "国服游戏目录"), ("jp", "日服游戏目录"), ("launcher", "日服官方启动器"))
 MODE_HINTS = {
     "cautious": "数字或格式未对齐时保留日文。商城价格、到账数量和地区专属内容使用日服原文。",
@@ -44,6 +47,20 @@ MODE_HINTS = {
 def label(parent, text, *, size=10, color=INK, background=None, bold=False, **kwargs):
     return tk.Label(parent, text=text, bg=background or parent["bg"], fg=color,
                     font=(FAMILY, size, "bold" if bold else "normal"), anchor="w", **kwargs)
+
+
+def pack_summary(payload):
+    def size(value):
+        if type(value) is not int or value < 0:
+            raise ValueError("资源分卷统计应为非负整数字节数")
+        for unit in ("B", "KiB", "MiB"):
+            if value < 1024:
+                return f"{value:g} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+            value /= 1024
+        return f"{value:.2f} GiB"
+
+    return "　·　".join(title + " " + size(payload[key]) for key, title in (
+        ("total_bytes", "完整"), ("new_bytes", "需传输"), ("reused_bytes", "可复用")))
 
 
 class TranslationWindow:
@@ -61,6 +78,7 @@ class TranslationWindow:
         self.mode_hint = tk.StringVar(master=root, value=MODE_HINTS["cautious"])
         self.source = tk.StringVar(master=root, value="local")
         self.pack_info = tk.StringVar(master=root)
+        self.pack_stats = tk.StringVar(master=root)
         self.play_hint = tk.StringVar(master=root)
         self.page = "home"
         self.result = {}
@@ -241,23 +259,28 @@ class TranslationWindow:
             self.controls.append(choice)
         label(page, "", textvariable=self.pack_info, size=9, color=MUTED).pack(
             anchor="w", pady=(self.u(3), self.u(8)))
-        body = tk.Frame(page, bg=PAPER, padx=self.u(15), pady=self.u(4), highlightbackground=LINE,
+        body = tk.Frame(page, bg=PAPER, padx=self.u(11), pady=self.u(4), highlightbackground=LINE,
                         highlightthickness=1)
         body.pack(fill="x")
         body.columnconfigure(0, weight=1)
-        actions = (
-            ("download-pack", "从 GitHub 获取最新资源包", "下载并校验完成后自动选用该包。"),
-            ("import-pack", "导入已下载的资源包", "选择与所有分卷放在一起的 cn-resources.json。"),
-            ("export-pack", "打包本机国服资源", "从路径设置中的国服目录导出到自选文件夹。"),
+        groups = (
+            ("GitHub 最新资源", "按需更新会复用本机分卷。", ("download-preview", "download-full", "download-pack")),
+            ("本地资源包", "完整包与增量包均可选索引导入。", ("compare-pack", "import-pack")),
+            ("从国服导出", "增量包以选定的旧索引为基准。", ("export-delta", "export-pack")),
         )
-        for row, (action, title, detail) in enumerate(actions):
+        for row, (title, detail, actions) in enumerate(groups):
             words = tk.Frame(body, bg=PAPER)
             words.grid(row=row, column=0, sticky="ew", pady=self.u(6))
             label(words, title, size=11, bold=True).pack(anchor="w")
             label(words, detail, size=9, color=MUTED).pack(anchor="w")
-            self.action_button(body, NAMES[action], lambda a=action: self.run(a),
-                               "Action.TButton" if row == 0 else "Plain.TButton").grid(
-                row=row, column=1, sticky="ew", padx=(self.u(8), 0), pady=self.u(4))
+            buttons = tk.Frame(body, bg=PAPER)
+            buttons.grid(row=row, column=1, sticky="e")
+            for action in actions:
+                style = "Action.TButton" if action == "download-pack" else "Plain.TButton"
+                self.action_button(buttons, NAMES[action], lambda a=action: self.run(a), style).pack(
+                    side="left", padx=(self.u(4), 0))
+        label(page, "", textvariable=self.pack_stats, size=9, color=TEAL).pack(
+            anchor="w", pady=(self.u(5), 0))
 
     def make_tools(self, page):
         self.mode_heading(page, "资源工具")
@@ -455,35 +478,48 @@ class TranslationWindow:
     def run(self, action):
         if self.busy:
             return
+        cli_action = PACK_COMMANDS.get(action, action)
         form = self.form()
-        if any(form[key] != self.settings[key] for key in action_paths(action, self.source.get())):
+        if any(form[key] != self.settings[key] for key in action_paths(cli_action, self.source.get())):
             self.show("paths")
             self.status("请先保存已修改的路径。", ERROR)
             return
         settings = {**self.settings, "mode": self.mode.get(), "source": self.source.get()}
-        if action == "export-pack":
+        if cli_action == "export-pack":
             if not settings["cn"]:
                 self.show("paths")
                 self.status("导出前请先选择并保存国服游戏目录。", ERROR)
                 return
-            output = filedialog.askdirectory(parent=self.root, title="选择国服资源包导出文件夹", mustexist=True)
+        if action in ("compare-pack", "export-delta"):
+            base = filedialog.askopenfilename(parent=self.root, title="选择用作比较基准的旧资源包索引",
+                                              filetypes=[("国服资源包索引", "*.json")])
+            if not base:
+                return
+            settings["base"] = base
+        if cli_action == "export-pack" or action == "download-full":
+            title = "选择完整包下载文件夹" if action == "download-full" else "选择国服资源包导出文件夹"
+            output = filedialog.askdirectory(parent=self.root, title=title, mustexist=True)
             if not output:
                 return
             settings["output"] = output
-        elif action == "import-pack":
+        elif action in ("import-pack", "compare-pack"):
             bundled_index = PROJECT / "cn-resources" / "cn-resources.json"
             if not bundled_index.is_file():
                 bundled_index = PROJECT / "cn-resources.json"
-            chosen = filedialog.askopenfilename(parent=self.root, title="选择国服资源包索引",
+            title = "选择要比较的新版资源包索引" if action == "compare-pack" else "选择完整包或增量包的资源索引"
+            chosen = filedialog.askopenfilename(parent=self.root, title=title,
                                                 initialdir=str(bundled_index.parent) if bundled_index.is_file() else None,
                                                 initialfile=bundled_index.name if bundled_index.is_file() else None,
                                                 filetypes=[("国服资源包索引", "*.json")])
             if not chosen:
                 return
             settings["pack"] = chosen
+        if cli_action == "download-pack":
+            settings["strategy"] = "full" if action == "download-full" else "incremental"
+            settings["preview"] = action == "download-preview"
         def worker():
             try:
-                cmd = self.backend.command(action, settings)
+                cmd = self.backend.command(cli_action, settings)
             except (ValueError, OSError) as exc:
                 self.messages.put(("invalid", str(exc)))
                 return
@@ -493,7 +529,7 @@ class TranslationWindow:
                 for line in child.stdout:
                     self.messages.put(("line", line))
                 self.messages.put(("done", child.wait()))
-        if action in ("status", "plan", "check-online", "download-pack", "import-pack", "export-pack"):
+        if cli_action in ("status", "plan", "check-online", "download-pack", "import-pack", "export-pack", "compare-pack"):
             self.show("log")
         self.begin(action, worker)
 
@@ -519,6 +555,11 @@ class TranslationWindow:
                     try:
                         self.result = json.loads(value.partition("：")[2])
                     except ValueError:
+                        pass
+                if value.startswith("资源分卷统计："):
+                    try:
+                        self.result["pack_stats"] = pack_summary(json.loads(value.partition("：")[2]))
+                    except (KeyError, TypeError, ValueError):
                         pass
                 if value.startswith(("正在", "将从", "操作未完成")):
                     self.status(value.strip()[:75])
@@ -547,10 +588,13 @@ class TranslationWindow:
             elif value != 0:
                 self.show("log")
                 self.status(f"{NAMES[action]}未完成，请查看运行记录。", ERROR)
-            elif action in ("import-pack", "download-pack"):
+            elif action in ("import-pack", "download-pack", "download-full"):
                 self.show("packs")
                 self.source.set("pack")
                 self.select_source()
+            elif action in ("compare-pack", "download-preview", "export-pack", "export-delta"):
+                self.show("packs")
+                self.status(f"{NAMES[action]}已完成。详情见运行记录。")
             elif action == "restore" and self.result.get("action") == "version_changed":
                 self.show("log")
                 self.status("版本已变化，请查看残留文件和恢复提示。", ERROR)
@@ -561,6 +605,8 @@ class TranslationWindow:
                 if action == "restore" and self.result.get("action") == "no_backup":
                     notices["restore"] = "该安装没有本工具登记的备份。"
                 self.status(notices.get(action, self.last_line[:75] or f"{NAMES[action]}已完成。"))
+            if "pack_stats" in self.result and kind == "done" and value == 0:
+                self.pack_stats.set(f"{NAMES[action]}　{self.result['pack_stats']}")
             return
         if self.busy:
             self.root.after(60, self.pump)

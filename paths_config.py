@@ -187,7 +187,7 @@ def save_settings(settings):
 
 
 def action_paths(action, source):
-    if action in ("import-pack", "download-pack"):
+    if action in ("import-pack", "download-pack", "compare-pack"):
         return ()
     if action == "export-pack":
         return ("cn",)

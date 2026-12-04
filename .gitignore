@@ -6,6 +6,9 @@
 !/*.py
 !/*.ps1
 !/*.cmd
+!/windows_launcher.cs
+!/licenses/
+!/licenses/AzurPromiliaJP2TC.txt
 !/tests/
 !/tests/*.py
 

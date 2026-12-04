@@ -117,6 +117,15 @@ class ResourcePackTests(unittest.TestCase):
             pack.export_pack(self.root, self.out)
         self.assertEqual(idx.read_bytes(), original)
 
+    def test_incorrect_chunk_hash_cannot_be_activated(self):
+        idx = pack.export_pack(self.root, self.out)
+        data = pack.read_index(idx)
+        data["files"][0]["chunks_sha256"][0] = "0" * 64
+        idx.write_bytes(pack._json(data))
+        with self.assertRaisesRegex(ValueError, "分块校验失败"):
+            pack.import_pack(idx, self.store)
+        self.assertIsNone(pack.active_info(self.store))
+
     def test_download_race_and_unusable_language_catalog_leave_current_import(self):
         idx = pack.export_pack(self.root, self.out)
         imported = pack.import_pack(idx, self.store, expected_active=None)
@@ -132,3 +141,69 @@ class ResourcePackTests(unittest.TestCase):
         new = pack.import_pack(next_index, self.store, expected_active=identity)
         self.assertNotEqual(imported, new)
         self.assertEqual(new, pack.import_pack(next_index, self.store, expected_active=identity))
+
+    def test_incremental_and_complete_exports_match_and_single_changed_block_is_transferred(self):
+        old = pack.export_pack(self.root, self.out)
+        first = pack.import_pack(old, self.store)
+        original = (self.root / self.name).read_bytes()
+        (self.root / self.name).write_bytes(original[:8] + b"changed!" + original[16:])
+        delta = pack.export_pack(self.root, self.base / "delta", base=old)
+        full = pack.export_pack(self.root, self.base / "full", base=old, delta_only=False)
+        self.assertEqual(delta.read_bytes(), full.read_bytes())
+        stats = pack.compare_packs(old, delta)
+        self.assertEqual((1, 0, 0), (stats["changed_files"], stats["added_files"], stats["removed_files"]))
+        volumes = list(delta.parent.glob("*.zip"))
+        self.assertEqual(len(volumes), 1)
+        with zipfile.ZipFile(volumes[0]) as archive:
+            self.assertEqual(archive.namelist(), ["0001/" + self.name])
+            self.assertEqual(archive.read(archive.namelist()[0]), b"changed!")
+        self.assertEqual(stats["download_bytes"], volumes[0].stat().st_size)
+        self.assertGreater(stats["reused_bytes"], stats["download_bytes"])
+        with self.assertRaises(pack.MissingParts) as error:
+            pack.import_pack(delta, self.base / "empty-store")
+        self.assertEqual(len(error.exception.parts), stats["reused_parts"])
+        index = pack.read_index(delta)
+        _, available = pack.reusable_parts(self.store, index)
+        self.assertEqual(stats["reused_parts"], len(available))
+        for i, rows in available.items():
+            rebuilt = self.base / "rebuilt" / index["parts"][i]["name"]
+            self.assertTrue(pack.materialize_part(index, i, rows, rebuilt))
+            self.assertEqual(rebuilt.read_bytes(), (full.parent / rebuilt.name).read_bytes())
+        # A rotated file name and a modified part must not mutate an older generation.
+        imported = pack.import_pack(delta, self.store)
+        self.assertEqual((first / self.name).read_bytes(), original)
+        self.assertEqual((imported / self.name).read_bytes(), (self.root / self.name).read_bytes())
+        self.assertEqual(pack.active_root(self.store, verify=True), imported)
+        self.assertEqual((pack.import_pack(full, self.base / "fresh") / self.name).read_bytes(),
+                         (imported / self.name).read_bytes())
+
+    def test_deletion_renaming_legacy_and_failed_reuse(self):
+        base = pack.export_pack(self.root, self.out)
+        legacy = pack.read_index(base)
+        for row in legacy["files"]:
+            row.pop("chunks_sha256", None)
+        # Also preserve original v1 wire formatting on a no-op re-export.
+        base.write_text(json.dumps(legacy, indent=3), encoding="utf-8")
+        unchanged = pack.export_pack(self.root, self.base / "same", base=base)
+        self.assertEqual(unchanged.read_bytes(), base.read_bytes())
+        self.assertEqual(list(unchanged.parent.glob("*.zip")), [])
+        previous = pack.import_pack(base, self.store)
+        old_name = self.name
+        name = old_name.replace("/a.r", "/zz.r")
+        (self.root / old_name).rename(self.root / name)
+        self.sources[name] = self.sources.pop(old_name)
+        delta = pack.export_pack(self.root, self.base / "delta", base=base)
+        stats = pack.compare_packs(base, delta)
+        self.assertEqual((stats["added_files"], stats["removed_files"], stats["changed_files"]), (1, 1, 0))
+        self.assertEqual(stats["download_bytes"], 0)
+        self.assertFalse(list(delta.parent.glob("*.zip")))
+        saved = (previous / old_name).read_bytes()
+        (previous / old_name).write_bytes(b"?" + saved[1:])
+        with self.assertRaises(pack.MissingParts) as error:
+            pack.import_pack(delta, self.store)
+        self.assertGreaterEqual(len(error.exception.parts), 1)
+        self.assertEqual(pack.active_root(self.store), previous)
+        (previous / old_name).write_bytes(saved)
+        current = pack.import_pack(delta, self.store)
+        self.assertFalse((current / old_name).exists())
+        self.assertEqual((current / name).read_bytes(), saved)

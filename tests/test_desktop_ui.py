@@ -4,8 +4,11 @@ import sys
 import time
 import tkinter as tk
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import desktop_backend
 from desktop_ui import NAMES, TranslationWindow
 
 
@@ -38,7 +41,7 @@ class TestBackend:
         return self.paths.copy()
 
     def command(self, action, paths):
-        if not paths["jp"] and action not in ("download-pack", "import-pack", "export-pack"):
+        if not paths["jp"] and action not in ("download-pack", "import-pack", "export-pack", "compare-pack"):
             raise ValueError("需要日服目录")
         self.commands.append(action)
         self.command_settings.append(paths.copy())
@@ -165,3 +168,76 @@ class DesktopWindowTest(unittest.TestCase):
         self.wait()
         self.assertEqual(self.backend.command_settings[-1]["output"], "D:/share")
         self.assertEqual(self.backend.source, "pack")
+
+    def test_preview_compares_without_clients_or_changing_source(self):
+        self.app.settings = {"cn": "", "jp": "", "launcher": ""}
+        self.app.fill_paths(self.app.settings)
+        self.backend.script = """print('资源分卷统计：{"total_bytes":4096,"new_bytes":1024,"reused_bytes":3072}')"""
+        self.button("download-preview").invoke()
+        self.wait()
+        self.assertEqual(self.backend.commands[-1], "download-pack")
+        self.assertTrue(self.backend.command_settings[-1]["preview"])
+        self.assertEqual(self.backend.command_settings[-1]["strategy"], "incremental")
+        self.assertIn("需传输 1.0 KiB", self.app.pack_stats.get())
+        self.assertEqual(self.app.page, "packs")
+        self.assertEqual(self.backend.source, "local")
+
+        with patch("desktop_ui.filedialog.askopenfilename", side_effect=["D:/old/index.json", "D:/new/index.json"]):
+            self.button("compare-pack").invoke()
+        self.wait()
+        self.assertEqual(self.backend.commands[-1], "compare-pack")
+        self.assertEqual(self.backend.command_settings[-1]["base"], "D:/old/index.json")
+        self.assertEqual(self.backend.command_settings[-1]["pack"], "D:/new/index.json")
+        self.assertIn("可复用 3.0 KiB", self.app.pack_stats.get())
+        self.assertEqual(self.backend.source, "local")
+
+    def test_incremental_export_and_full_download_keep_distinct_paths_and_source(self):
+        with patch("desktop_ui.filedialog.askopenfilename", return_value="D:/v1/cn-resources.json"), \
+             patch("desktop_ui.filedialog.askdirectory", return_value="D:/delta"):
+            self.button("export-delta").invoke()
+        self.wait()
+        self.assertEqual(self.backend.commands[-1], "export-pack")
+        self.assertEqual(self.backend.command_settings[-1]["base"], "D:/v1/cn-resources.json")
+        self.assertEqual(self.backend.command_settings[-1]["output"], "D:/delta")
+        self.assertEqual(self.backend.source, "local")
+        with patch("desktop_ui.filedialog.askdirectory", return_value="D:/full"):
+            self.button("download-full").invoke()
+        self.wait()
+        self.assertEqual(self.backend.commands[-1], "download-pack")
+        self.assertEqual(self.backend.command_settings[-1]["output"], "D:/full")
+        self.assertEqual(self.backend.command_settings[-1]["strategy"], "full")
+        self.assertEqual(self.backend.source, "pack")
+
+    def test_cancelled_index_or_output_selection_does_not_start_a_job(self):
+        with patch("desktop_ui.filedialog.askopenfilename", side_effect=["D:/old/cn-resources.json", ""]):
+            self.button("compare-pack").invoke()
+        with patch("desktop_ui.filedialog.askopenfilename", return_value=""), \
+             patch("desktop_ui.filedialog.askdirectory") as output:
+            self.button("export-delta").invoke()
+            output.assert_not_called()
+        with patch("desktop_ui.filedialog.askdirectory", return_value=""):
+            self.button("download-full").invoke()
+        self.assertFalse(self.backend.commands)
+        self.assertIsNone(self.app.busy)
+
+
+class DesktopPackCommandTests(unittest.TestCase):
+    def test_portable_pythonw_uses_the_console_interpreter_in_its_own_directory(self):
+        with TemporaryDirectory() as directory:
+            python = Path(directory, "python.exe")
+            python.touch()
+            with patch.object(desktop_backend.sys, "executable", str(python.with_name("pythonw.exe"))):
+                args = desktop_backend.command("download-pack", {"strategy": "incremental", "preview": True})
+            self.assertEqual(args[0], str(python))
+            self.assertEqual(args[-4:], ["download-pack", "--strategy", "incremental", "--preview"])
+            self.assertIn(str(desktop_backend.PROJECT / "full_translation.py"), args)
+
+    def test_compare_and_full_download_use_only_selected_files(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            old = str(folder / "old" / "cn-resources.json")
+            new = str(folder / "new" / "cn-resources.json")
+            args = desktop_backend.command("compare-pack", {"base": old, "pack": new})
+            self.assertEqual(args[-5:], ["compare-pack", "--base", old, "--pack", new])
+            args = desktop_backend.command("download-pack", {"strategy": "full", "output": str(folder)})
+            self.assertEqual(args[-5:], ["download-pack", "--strategy", "full", "--output", str(folder)])

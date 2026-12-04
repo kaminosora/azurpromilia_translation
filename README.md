@@ -4,22 +4,25 @@
 
 ## 下载与更新国服资源
 
+支持 Windows 10 / 11 x64。将 ZIP 完整解压到游戏目录外可写的文件夹，双击 **汉化助手.exe**。发行包自带隔离的 CPython、Tk、PowerShell、资源格式库、字体和图像依赖，普通玩家无需安装 Python 或 PowerShell 7。
+
 | 使用场景 | 下载与操作 |
 | --- | --- |
-| 首次使用，想一次下载程序与整套资源 | 下载[程序＋国服资源离线套装](https://github.com/kaminosora/azurpromilia_translation/releases/latest/download/azurpromilia-offline.zip)，解压到工具专用目录，双击 `汉化助手.cmd`。在「国服资源」点 **导入资源包**，选择套装中的 `cn-resources/cn-resources.json`。 |
-| 首次使用，想让程序自己下载 | 下载[汉化助手程序](https://github.com/kaminosora/azurpromilia_translation/releases/latest/download/azurpromilia-translation.zip)，解压后双击 `汉化助手.cmd`，在「国服资源」点 **下载 / 更新**。下载和校验成功后自动选用该包，页面显示国服版本。 |
-| 已有程序，只更新资源 | 直接点 **下载 / 更新**。工具使用同一份最新正式 Release 的索引和分卷，复用已校验的下载缓存。若要手动导入，从[最新 Release](https://github.com/kaminosora/azurpromilia_translation/releases/latest) 下载 `cn-resources.json` 和该索引列出的全部 `cn-resources-*.zip` 到同一文件夹，再选择这个 JSON。分卷保持 ZIP 原样。 |
-| 已安装国服，想制作资源包或直接使用 | 完成国服游戏内资源下载，退出客户端。在「路径设置」保存国服目录，然后在「国服资源」点 **导出资源包**，选择输出文件夹。将索引和它列出的全部分卷一起交给其他用户即可。自己游玩也可直接选 **本地国服**。 |
+| 新用户，一次下载程序与所有国服资源 | 下载[程序＋资源离线套装](https://github.com/kaminosora/azurpromilia_translation/releases/latest/download/azurpromilia-offline.zip)，解压后打开助手。在「国服资源」点 **导入资源包**，选择套装中的 `cn-resources/cn-resources.json`。 |
+| 新用户，想让程序下载 | 下载[Windows x64 程序包](https://github.com/kaminosora/azurpromilia_translation/releases/latest/download/azurpromilia-translation.zip)，打开助手，在「国服资源」点 **下载 / 更新**。首次没有可复用资源时，会下载整套国服资源。 |
+| 已有程序，只更新资源 | 在「国服资源」点 **查看下载量**，可先看本次需要联网的分卷和预计字节数。点 **下载 / 更新**，会校验已导入的资源及缓存，只下载缺少或损坏的分卷。全部校验完成后自动切换到新版包。 |
+| 想保留完整资源包或转交其他人 | 选 **下载完整包**，指定保存目录。也可从[最新 Release](https://github.com/kaminosora/azurpromilia_translation/releases/latest) 下载 `cn-resources.json` 和它列出的所有 `cn-resources-*.zip`，放在同一文件夹。导入时选择 JSON，分卷保持原样。 |
+| 自己装了国服，想制作资源包 | 在国服内完成热更和资源下载，退出国服，在「路径设置」保存国服路径。点 **导出完整包** 可分享给首次使用者；点 **导出增量包**，选择旧版索引和新的输出目录，可把新索引和本次变化分卷交给已经导入旧包的玩家。 |
 
-汉化助手按资源清单挑选构建所用的国服文件，包含两层语言资源，以及匹配界面、美术、字体和剧情视频所需的资源包。导出可以单独在装有国服的电脑上完成。导入和联网更新只写工具目录，通过校验后才切换资源来源。玩家使用「替换并启动游玩」后，工具才会写入日服。请将工具解压至游戏目录以外的可写文件夹；软件升级时保留 `local-state` 中的日服原件备份和 `local-data` 中的资源缓存。
+**增量更新怎样省流量**　工具通过 SHA-256 识别未变文件，超过 128 MiB 的文件可按 128 MiB 块复用。增量包的接收方先导入对应旧版，以后只需选择增量包里的新索引。若缺少可复用的原件，可按提示补齐指定分卷，或选「下载 / 更新」联网获取。全部文件通过校验后才启用新版本。「比较两个索引」可以离线查看新增、更改、移除的文件数量和预计传输量。客户端重新打包大量素材时，实际下载量可能接近全量。
 
-首个资源包使用国服热更 **3325092**，包含 86 个文件、15 个分卷。分卷合计约 1.69 GiB，导入展开后约 1.78 GiB；生成补丁和备份日服原件另需磁盘空间。日后国服有更新，作者可单独发新版资源包，已安装的程序继续使用「下载 / 更新」。如果未来某版完整套装超过 GitHub 的单附件上限，请使用程序包联网更新，或下载同版索引和分卷。[GitHub Release 附件说明](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
+首个资源包使用国服热更 **3325092**，包含 86 个文件、15 个分卷。分卷合计约 1.69 GiB，导入展开后约 1.78 GiB。构建补丁和备份日服原件另需磁盘空间。未来某版离线套装如超过 GitHub 单附件上限，仍可从同一 Release 取得独立程序和完整分卷。[GitHub Release 附件说明](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
 
-**运行环境**　Windows、带 Tk 的 Python 3.9 或更高版本、PowerShell 7.4 或更高版本。日服需自行完成游戏内资源下载。离线套装包含程序与国服资源；首次构建如缺少固定版本的资源读取库或字体、图像依赖，仍需联网获取。
+导入、比较、联网更新均可在未指定游戏路径的情况下使用。正式应用补丁前请下载完整日服资源。升级程序请将新版解压到原工具目录，保留 `local-state` 中的原件备份及 `local-data` 中的资源缓存。
 
 ## 使用
 
-双击 **[汉化助手.cmd](汉化助手.cmd)** 打开窗口。首次打开会检测国服、日服与日服官方启动器的位置。可以在「路径设置」中浏览目录、重新检测并保存；如果启动器单独安装，也可以直接指定其 EXE 文件。若有多份日服，请在官方启动器设置中选中同一套游戏目录。
+双击 **汉化助手.exe** 打开窗口。源码用户可通过 **[汉化助手.cmd](汉化助手.cmd)** 打开同一个窗口。首次打开会检测国服、日服与日服官方启动器的位置。可以在「路径设置」中浏览目录、重新检测并保存；如果启动器单独安装，也可以直接指定其 EXE 文件。若有多份日服，请在官方启动器设置中选中同一套游戏目录。
 
 1. 完全退出日服游戏和托盘启动器，在首页点击 **还原并启动查更**。工具从本地备份还原已登记的文件并打开官方启动器。在启动器中进入游戏，让游戏内资源检查和下载完成。
 2. 退出日服游戏和托盘启动器。使用资源包的用户在「国服资源」点 **下载 / 更新**，或导入自己收到的新版包。使用本地国服的用户先在国服补齐下载。回到首页选择 **谨慎** 或 **宽松**，点击 **替换并启动游玩**。
@@ -33,7 +36,7 @@
 
 窗口会记住选择，点替换后才写入游戏。两种模式分别缓存；在已安装补丁的情况下切换，若新模式尚无缓存，替换操作会先从本机备份还原，再生成和应用。若只想预览，且当前已装补丁、所选模式尚无缓存，先点 **还原日服原件**，再点 **生成覆盖报告**。还原与意外热更恢复均使用当前安装记录。
 
-首次构建会下载并校验固定版本的资源格式库。缺少 fontTools 的 Python 环境也会下载并校验其依赖包。图集缩放用 Pillow 的 BC3 编码，常见的 64 位 Windows CPython 3.9–3.13 可自动获取已固定摘要的 wheel。其他 Python 版本如缺少此编码，请先安装支持 BC3 的 Pillow。[资源格式库与许可证](https://github.com/idiotbaka/AzurPromiliaJP2TC) · [fontTools](https://github.com/fonttools/fonttools)
+自行运行源码需要 Windows、带 Tk 的 Python 3.9+ 和 PowerShell 7.4+。源码版在本机缺少固定版本的资源读取库、字体或图像工具时会联网补齐；常见的 Windows x64 CPython 3.9–3.13 可使用固定摘要的 Pillow wheel。Windows 发行包已包含这些组件。编译入口为 [build_windows.py](build_windows.py)，可在带 Tk 的 Windows x64 CPython 3.13 上运行。程序 ZIP 保留资源处理源码，用于匹配构建缓存。[CPython](https://www.python.org/downloads/windows/) · [PowerShell](https://github.com/PowerShell/PowerShell/releases/tag/v7.6.9) · [资源格式库与许可证](https://github.com/idiotbaka/AzurPromiliaJP2TC) · [fontTools](https://github.com/fonttools/fonttools) · [Pillow](https://github.com/python-pillow/Pillow)
 
 命令行也可通过同一入口运行，在项目目录的 PowerShell 中指定游戏根目录或对应的 `*_Data` 目录。首次构建会逐个重建游戏资源，建议预留十余分钟和数 GB 临时空间。窗口停留在 `textures` 或 `atlas_fit` 时正在处理图像。同版本再次运行可复用已生成的缓存。
 
@@ -41,6 +44,10 @@
 .\汉化助手.cmd export-pack --cn "E:\Games\AzurPromilia" --output "E:\分享\国服资源"
 .\汉化助手.cmd import-pack --pack "E:\分享\国服资源\cn-resources.json"
 .\汉化助手.cmd download-pack
+.\汉化助手.cmd download-pack --preview
+.\汉化助手.cmd download-pack --strategy full --output "E:\分享\完整国服包"
+.\汉化助手.cmd compare-pack --base "E:\旧包\cn-resources.json" --pack "E:\新包\cn-resources.json"
+.\汉化助手.cmd export-pack --cn "E:\Games\AzurPromilia" --base "E:\旧包\cn-resources.json" --output "E:\分享\增量包"
 .\汉化助手.cmd plan --source pack --jp "E:\Games\YostarGames" --mode cautious
 .\汉化助手.cmd apply --source pack --jp "E:\Games\YostarGames" --mode relaxed
 .\汉化助手.cmd plan --cn "E:\Games\AzurPromilia" --jp "E:\Games\YostarGames"
@@ -54,6 +61,8 @@
 ## 覆盖范围
 
 **验证范围**　已用真实安装文件构建补丁并在独立日服副本上验证替换与还原。游戏内显示尚未逐屏实机验收。修改后的主表和字符串池能解码回读，其校验值与日服官方原件不同。客户端如果强制核验，可能重新下载或拒绝加载。
+
+当期国服 `3325092`、日服 `3330236` 的实测中，谨慎模式改写 158,542 行，宽松模式改写 159,138 行。两模式各生成 33 个日服文件；从本地国服和从资源包分别构建，逐文件 SHA-256 完全一致。模拟日服热更覆盖一个文件后，恢复流程复原其余 32 个，剩余旧补丁数为 0。
 
 下列逐项数据是 **2026 年 12 月 2 日**的覆盖样例，日服内置 `3075915`、热更 `3299062`，国服内置 `2868078`、热更 `3292500`。使用新国服包时，点「资源工具」中的「生成覆盖报告」可查看当前两端的实测数字。当时的热更主表中，谨慎模式改写 158,549 行，宽松模式改写 159,150 行。从国服热更 `3271113` 到 `3292500`，主语言表仅有一条文本变化。`soulessence` 表的行 `43370579762176` 从「夏尔牵绊剧情」改为「夏儿牵绊剧情」，两种模式都采用新版写法。
 

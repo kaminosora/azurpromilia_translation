@@ -32,14 +32,15 @@ class PackCliTests(unittest.TestCase):
     def test_pack_management_does_not_require_jp(self):
         with patch.object(cli, "data_dir", return_value=self.cn) as lookup, \
              patch.object(cn_pack, "export_pack") as export, patch.object(cn_pack, "import_pack") as load, \
-             patch("pack_download.update_pack", return_value={}) as update:
+             patch.object(cn_pack, "read_index", return_value={"parts": [{"size": 100}]}), \
+             patch("pack_download.update_pack", return_value={"total_bytes":100,"new_bytes":60,"reused_bytes":40}) as update:
             self.run_cli("export-pack", "--cn", self.cn, "--output", self.cache)
             self.run_cli("import-pack", "--pack", self.index)
             self.run_cli("download-pack")
         lookup.assert_called_once_with(self.cn, "CN")
         export.assert_called_once_with(self.cn, self.cache)
         load.assert_called_once_with(self.index, self.store)
-        update.assert_called_once_with(self.store)
+        update.assert_called_once_with(self.store, strategy="incremental", preview=False, output=None)
 
     def test_pack_builds_pin_source_and_separate_modes(self):
         stages = []
@@ -62,6 +63,19 @@ class PackCliTests(unittest.TestCase):
         active.assert_called_with(self.store, verify=True)
         self.assertNotEqual(stages[0], stages[1])
         self.assertTrue(all(p.is_relative_to(self.cache / "pack-builds" / digest(self.index)) for p in stages))
+
+    def test_compare_and_full_preview_work_without_a_game(self):
+        fields = {"full_bytes": 500, "download_bytes": 100, "reused_bytes": 400}
+        with patch.object(cli, "data_dir", side_effect=AssertionError("不应查找客户端")), \
+             patch.object(cn_pack, "read_index", return_value={"version": "22"}) as read, \
+             patch.object(cn_pack, "compare_packs", return_value=fields) as compare, \
+             patch("pack_download.update_pack", return_value={"total_bytes":500, "new_bytes":500,
+                                                              "reused_bytes":0}) as download:
+            self.run_cli("compare-pack", "--base", self.index, "--pack", self.cache / "second.json")
+            self.run_cli("download-pack", "--strategy", "full", "--preview")
+        read.assert_called_once_with(self.index)
+        compare.assert_called_once_with({"version": "22"}, self.cache / "second.json")
+        download.assert_called_once_with(self.store, strategy="full", preview=True, output=None)
 
     def test_missing_pack_never_falls_back_and_restore_does_not_need_one(self):
         with patch.object(cli, "data_dir", return_value=self.jp) as lookup, \
