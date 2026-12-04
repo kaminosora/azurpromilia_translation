@@ -126,6 +126,25 @@ class ResourcePackTests(unittest.TestCase):
             pack.import_pack(idx, self.store)
         self.assertIsNone(pack.active_info(self.store))
 
+    def test_archive_encoder_changes_do_not_change_baseline_identity(self):
+        index = pack.export_pack(self.root, self.out)
+        data = pack.read_index(index)
+        source = self.out / data["parts"][0]["name"]
+        converted = self.out / "converted.zip"
+        with zipfile.ZipFile(source) as old, zipfile.ZipFile(converted, "w") as other:
+            for name in old.namelist():
+                other.writestr(name, old.read(name), compress_type=zipfile.ZIP_STORED)
+        volume = converted.read_bytes()
+        sha = hashlib.sha256(volume).hexdigest()
+        name = f"cn-resources-{sha}.zip"
+        converted.rename(self.out / name)
+        data["parts"][0] = {"name": name, "size": len(volume), "sha256": sha}
+        index.write_bytes(pack._json(data))
+        sparse = pack.export_pack(self.root, self.base / "sparse", base=index)
+        full = pack.export_pack(self.root, self.base / "full", base=index, delta_only=False)
+        self.assertEqual(sparse.read_bytes(), full.read_bytes())
+        self.assertEqual((full.parent / name).read_bytes(), volume)
+
     def test_download_race_and_unusable_language_catalog_leave_current_import(self):
         idx = pack.export_pack(self.root, self.out)
         imported = pack.import_pack(idx, self.store, expected_active=None)

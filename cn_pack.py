@@ -1,5 +1,6 @@
 """Export and atomically activate a versioned, data-only Chinese resource pack."""
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -260,6 +261,22 @@ def materialize_part(index, partno, rows, destination):
         return False
 
 
+def _original_volume(base, part, group, path):
+    # A different compression implementation can produce different ZIP bytes for the
+    # same files. Preserve the historical volume identity in both complete and sparse exports.
+    _require(not isinstance(base, dict) and (Path(base).parent / part["name"]).is_file(),
+             "原分卷使用了不同的压缩编码，请将基础完整包的分卷放在旧索引旁，再完整导出")
+    shutil.copyfile(local_path(Path(base).parent, part["name"]), path)
+    wanted = {_member(r, i): (r, i, _length(r, i)) for r, i in group}
+    with _checked_archive(path, part, wanted) as archive:
+        for name, (row, number, _) in wanted.items():
+            with archive.open(name) as src:
+                fragment = hashlib.sha256()
+                for block in iter(lambda: src.read(BLOCK), b""):
+                    fragment.update(block)
+            _require(fragment.hexdigest() == _chunk_hash(row, number), "旧分卷的解压内容与当前国服不一致")
+
+
 def _reused_volumes(index, matches):
     result = {}
     for n, group in enumerate(_expected_members(index)):
@@ -319,6 +336,9 @@ def export_pack(cn, destination, *, base=None, delta_only=None):
             path = work / "volume.tmp"
             _archive(path, ((r, i, local_path(root, r["path"])) for r, i in group))
             sha = digest(path)
+            if known and known["sha256"] != sha:
+                _original_volume(base, known, group, path)
+                sha = known["sha256"]
             name = f"cn-resources-{sha}.zip"
             size = path.stat().st_size
             _require(size <= MAX_PART, "压缩分卷超出支持的容量")
@@ -406,6 +426,31 @@ def reusable_parts(store, index):
     return (active[1] if active else None), _available(active, target, set(range(len(target["parts"]))))
 
 
+@contextmanager
+def _checked_archive(path, part, wanted):
+    _require(path.stat().st_size == part["size"], f"资源包分卷大小不符：{part['name']}")
+    # Check and unpack the same open file. Bound the central directory before zipfile parses it.
+    with path.open("rb") as src:
+        h = hashlib.sha256()
+        for chunk in iter(lambda: src.read(BLOCK), b""):
+            h.update(chunk)
+        _require(h.hexdigest() == part["sha256"], f"资源包分卷 SHA-256 不符：{part['name']}")
+        _require(part["size"] >= 22, "分卷 ZIP 文件尾不完整")
+        src.seek(-22, 2)
+        marker, disk, first, count_disk, count, size, offset, comment = struct.unpack("<4s4H2IH", src.read(22))
+        _require(marker == b"PK\x05\x06" and disk == first == comment == 0 and count_disk == count == len(wanted)
+                 and size <= 512 * count and offset + size == part["size"] - 22, "分卷 ZIP 目录结构与索引不符")
+        with zipfile.ZipFile(src) as archive:
+            names = archive.namelist()
+            _require(len(names) == len(wanted) and set(names) == wanted.keys(), "分卷含未知或重复资源条目")
+            for name, (row, number, length) in wanted.items():
+                info = archive.getinfo(name)
+                _require(info.file_size == length and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                         and not info.flag_bits & 1 and not stat.S_ISLNK(info.external_attr >> 16),
+                         "分卷含非法长度、加密或链接条目")
+            yield archive
+
+
 def _extract(index, folder, root, active):
     missing = {i for i, p in enumerate(index["parts"]) if not (folder / p["name"]).exists()}
     available = _available(active, index, missing)
@@ -421,32 +466,14 @@ def _extract(index, folder, root, active):
                     _copy_chunk(inp, number, _length(row, number), out.write)
             continue
         path = local_path(folder, part["name"])
-        _require(path.stat().st_size == part["size"], f"资源包分卷大小不符：{part['name']}")
-        # Check and unpack the same open file. Bound the central directory before zipfile parses it.
-        with path.open("rb") as src:
-            h = hashlib.sha256()
-            for chunk in iter(lambda: src.read(BLOCK), b""):
-                h.update(chunk)
-            _require(h.hexdigest() == part["sha256"], f"资源包分卷 SHA-256 不符：{part['name']}")
-            _require(part["size"] >= 22, "分卷 ZIP 文件尾不完整")
-            src.seek(-22, 2)
-            marker, disk, first, count_disk, count, size, offset, comment = struct.unpack("<4s4H2IH", src.read(22))
-            _require(marker == b"PK\x05\x06" and disk == first == comment == 0 and count_disk == count == len(wanted)
-                     and size <= 512 * count and offset + size == part["size"] - 22, "分卷 ZIP 目录结构与索引不符")
-            with zipfile.ZipFile(src) as archive:
-                names = archive.namelist()
-                _require(len(names) == len(wanted) and set(names) == wanted.keys(), "分卷含未知或重复资源条目")
-                for name, (row, number, length) in wanted.items():
-                    info = archive.getinfo(name)
-                    _require(info.file_size == length and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
-                             and not info.flag_bits & 1 and not stat.S_ISLNK(info.external_attr >> 16),
-                             "分卷含非法长度、加密或链接条目")
-                    target = root / row["path"]
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with archive.open(info) as inp, target.open("ab" if number else "xb") as out:
-                        _require(out.tell() == number * CHUNK, "分卷写入顺序不正确")
-                        shutil.copyfileobj(inp, out, BLOCK)
-                        _require(out.tell() == number * CHUNK + length, "分卷解压长度不正确")
+        with _checked_archive(path, part, wanted) as archive:
+            for name, (row, number, length) in wanted.items():
+                target = root / row["path"]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(name) as inp, target.open("ab" if number else "xb") as out:
+                    _require(out.tell() == number * CHUNK, "分卷写入顺序不正确")
+                    shutil.copyfileobj(inp, out, BLOCK)
+                    _require(out.tell() == number * CHUNK + length, "分卷解压长度不正确")
 
 
 def _verify(root, index):
