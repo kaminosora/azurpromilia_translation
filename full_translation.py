@@ -261,17 +261,41 @@ def describe(stage):
 
 def main(argv=None):
     from paths_config import mode_report_path
-    cli = argparse.ArgumentParser(description="从本机资源生成、安装或还原日服游戏内简中。")
+    cli = argparse.ArgumentParser(description="从本地国服或导入的国服资源包生成、安装和还原日服汉化。")
     cli.add_argument("action", choices=["plan", "apply", "restore", "inventory", "status", "details",
-                                       "prepare-update", "finish-update", "recover-update", "check-online", "guarded-start", "play"])
+                                       "prepare-update", "finish-update", "recover-update", "check-online", "guarded-start", "play",
+                                       "export-pack", "import-pack", "download-pack"])
     for region, default in DEFAULTS.items():
         cli.add_argument("--" + region.lower(), type=Path, default=default)
     cli.add_argument("--state", type=Path, default=PROJECT / "local-state")
     cli.add_argument("--cache", type=Path, default=PROJECT / "local-data")
+    cli.add_argument("--source", choices=("local", "pack"), default="local", help="翻译来源：本地国服 local 或已导入资源包 pack")
+    cli.add_argument("--pack", type=Path, help="导入的 cn-resources.json（分卷应在同目录）")
+    cli.add_argument("--output", type=Path, help="导出国服资源包的目标目录")
     cli.add_argument("--stage", type=Path, help="使用已经生成的完整补丁目录")
     cli.add_argument("--mode", choices=gameplay.MODES, help="主表文本替换条件：cautious 谨慎（默认），relaxed 宽松")
     cli.add_argument("--launcher", type=Path, help="日服官方启动器路径（查更启动和汉化游玩使用）")
     args = cli.parse_args(argv)
+    pack_store = args.cache.resolve() / "cn-packs"
+    if args.action == "export-pack":
+        from cn_pack import export_pack
+        if not args.output:
+            cli.error("导出需要 --output 指定目标目录")
+        result = export_pack(data_dir(args.cn, "CN"), args.output)
+        print(f"国服资源包已导出：{result}")
+        return
+    if args.action == "import-pack":
+        from cn_pack import import_pack
+        if not args.pack:
+            cli.error("导入需要 --pack 指定 cn-resources.json")
+        root = import_pack(args.pack, pack_store)
+        print(f"国服资源包已校验并导入：{root}")
+        return
+    if args.action == "download-pack":
+        from pack_download import update_pack
+        result = update_pack(pack_store)
+        print("国服资源包更新结果：" + json.dumps(result, ensure_ascii=False, default=str))
+        return
     mode = args.mode or "cautious"
     latest_details = args.cache.resolve() / "未对齐明细.html"
     mode_details = mode_report_path(latest_details.parent, mode)
@@ -300,7 +324,7 @@ def main(argv=None):
         else:
             print("已核对并恢复本工具登记的日服原件，可运行官方更新。")
         if result["action"] != "version_changed":
-            print("完成日服及国服游戏内资源下载，退出游戏与启动器，再执行「替换并启动游玩」或「更新后仅替换」。")
+            print("完成日服更新，补齐本地国服资源或更新导入的国服资源包，退出游戏与启动器后再执行「替换并启动游玩」。")
         return
     if args.action == "restore":
         result = update_workflow.restore(jp, args.state)
@@ -333,12 +357,23 @@ def main(argv=None):
         if installing:
             native_install.checked_mode(plan_mode)
     else:
-        regions = {"JP": jp, "CN": data_dir(args.cn, "CN")}
+        stage_cache = args.cache
+        if args.source == "pack":
+            from cn_pack import active_root
+            cn = active_root(pack_store, verify=True)
+            index = cn.parent / "cn-resources.json"
+            # Content can change under an unchanged official manifest after optional downloads.
+            # Pin this build to the verified immutable snapshot, including during a concurrent update.
+            stage_cache = args.cache / "pack-builds" / local_catalog.digest(index)
+            print(f"国服来源：已导入资源包（热更 {json.loads(index.read_bytes())['version']}）", flush=True)
+        else:
+            cn = data_dir(args.cn, "CN")
+        regions = {"JP": jp, "CN": cn}
         if args.action == "inventory":
             from inventory import inventory
             print(json.dumps(inventory(regions), ensure_ascii=False, indent=2))
             return
-        stage = cached_stage(regions, args.cache, build_allowed=False, mode=mode)
+        stage = cached_stage(regions, stage_cache, build_allowed=False, mode=mode)
         if not stage:
             install = native_install.NativeInstallation(jp, args.state)
             with exclusive(install.lock):
@@ -355,7 +390,7 @@ def main(argv=None):
                     if result["action"] not in ("restored", "official"):
                         raise ValueError("日服状态在准备构建时发生变化，请检查安装状态后重试。")
             print("将从本机两服的当前版本构建补丁，游戏文件不会在构建阶段更改。", flush=True)
-            stage = cached_stage(regions, args.cache, mode=mode)
+            stage = cached_stage(regions, stage_cache, mode=mode)
     if not args.stage:
         write_details(stage)
         write_details(stage, mode_details)

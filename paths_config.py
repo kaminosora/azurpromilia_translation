@@ -11,6 +11,7 @@ SETTINGS_FILE = PROJECT / "local-state" / "desktop-paths.json"
 LAUNCHER = "AZUPRO_JP_Gamelauncher"
 FIELDS = ("jp", "cn", "launcher")
 MODE_NAMES = {"cautious": "谨慎", "relaxed": "宽松"}
+SOURCE_NAMES = {"local": "本地国服", "pack": "已导入资源包"}
 LABELS = {"jp": "日服游戏", "cn": "国服游戏", "launcher": "日服启动器"}
 NEEDS_BOTH = {"plan", "apply", "finish-update", "inventory", "details", "play"}
 NEEDS_JP = {"status", "restore", "prepare-update", "recover-update", "check-online", "guarded-start"}
@@ -32,7 +33,9 @@ def load_settings():
     if not isinstance(settings, dict) or settings.get("schema") != 1:
         settings = {}
     mode = settings.get("mode", "cautious")
-    return {**_values(settings), "mode": mode if isinstance(mode, str) and mode in MODE_NAMES else "cautious"}
+    source = settings.get("source", "local")
+    return {**_values(settings), "mode": mode if isinstance(mode, str) and mode in MODE_NAMES else "cautious",
+            "source": source if isinstance(source, str) and source in SOURCE_NAMES else "local"}
 
 
 def _absolute(value):
@@ -123,11 +126,12 @@ def _locations():
         yield "launcher", base / LAUNCHER
 
 
-def detect_settings(current):
+def detect_settings(current, *, include_cn=True):
     result = dict.fromkeys(FIELDS, "")
+    wanted = FIELDS if include_cn else ("jp", "launcher")
 
     def try_path(key, value):
-        if value and not result[key]:
+        if key in wanted and value and not result[key]:
             try:
                 result[key] = str(_resolve(key, value))
             except (OSError, ValueError, RuntimeError):
@@ -139,13 +143,15 @@ def detect_settings(current):
         try_path("jp", Path(result["launcher"]).parent.parent / "AZUPRO_JP")
     if result["jp"]:
         try_path("launcher", Path(result["jp"]).parent.parent / LAUNCHER)
-    if not all(result.values()):
+    if not all(result[key] for key in wanted):
         for key, value in _locations():
             try_path(key, value)
             if key == "jp" and result["jp"]:
                 try_path("launcher", Path(result["jp"]).parent.parent / LAUNCHER)
-            if all(result.values()):
+            if all(result[field] for field in wanted):
                 break
+    if not include_cn:
+        result["cn"] = _values(current)["cn"]
     return result
 
 
@@ -163,24 +169,53 @@ def save_mode(mode):
     return _save({"mode": mode})
 
 
+def save_source(source):
+    if source not in SOURCE_NAMES:
+        raise ValueError("请选择本地国服或已导入资源包")
+    return _save({"source": source})
+
+
 def save_settings(settings):
     result = _values(settings)
+    saved = load_settings()
     for key, value in result.items():
         if value:
+            if key == "cn" and saved["source"] == "pack" and value == saved["cn"]:
+                continue
             result[key] = str(_resolve(key, value))
     return _save(result)
 
 
-def validate_settings(settings, action):
+def action_paths(action, source):
+    if action in ("import-pack", "download-pack"):
+        return ()
+    if action == "export-pack":
+        return ("cn",)
     if action not in NEEDS_BOTH | NEEDS_JP:
         raise ValueError(f"未知操作：{action}")
-    result = _values(settings)
+    keys = ["jp"]
+    if action in NEEDS_BOTH and source == "local":
+        keys.append("cn")
+    if action in ("play", "guarded-start"):
+        keys.append("launcher")
+    return tuple(keys)
+
+
+def validate_settings(settings, action):
+    result = dict.fromkeys(FIELDS, "")
+    source = settings.get("source", "local")
+    if source not in SOURCE_NAMES:
+        raise ValueError("未知国服资源来源")
+    keys = action_paths(action, source)
     if action == "details" and mode_report_path(PROJECT / "local-data", settings.get("mode", "cautious")).is_file():
         return result
-    for key in (("jp", "cn") if action in NEEDS_BOTH else ("jp",)):
+    values = _values(settings)
+    for key in keys:
+        if key == "launcher":
+            result[key] = str(resolve_launcher(result["jp"], values["launcher"]))
+            continue
+        result[key] = values[key]
         if not result[key]:
             raise ValueError(f"请先在路径设置中选择{LABELS[key]}安装目录。")
         result[key] = str(_resolve(key, result[key]))
-    if action in ("play", "guarded-start"):
-        result["launcher"] = str(resolve_launcher(result["jp"], result["launcher"]))
     return result

@@ -46,7 +46,7 @@ class DesktopPathsTests(unittest.TestCase):
             paths.resolve_launcher(self.jp, other_exe)
 
     def test_save_load_partial_invalid_and_corrupt_configuration(self):
-        empty = {**dict.fromkeys(paths.FIELDS, ""), "mode": "cautious"}
+        empty = {**dict.fromkeys(paths.FIELDS, ""), "mode": "cautious", "source": "local"}
         self.assertEqual(paths.load_settings(), empty)
         saved = paths.save_settings({"cn": str(self.cn.parent), "jp": "", "launcher": ""})
         self.assertEqual(saved, {**empty, "cn": str(self.cn)})
@@ -78,6 +78,43 @@ class DesktopPathsTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--mode") + 1], "relaxed")
         for action in ("guarded-start", "check-online", "status", "prepare-update", "recover-update", "restore"):
             self.assertNotIn("--mode", desktop_backend.command(action, settings))
+
+    def test_import_export_and_download_only_require_their_own_paths(self):
+        index = self.root / "unpacked" / "cn-resources.json"
+        for action, options, expected in (
+                ("import-pack", {"pack": str(index)}, ["--pack", str(index)]),
+                ("download-pack", {}, []),
+                ("export-pack", {"output": str(self.root), "cn": str(self.cn)}, ["--output", str(self.root)])):
+            argv = desktop_backend.command(action, options)
+            self.assertNotIn("--jp", argv)
+            self.assertNotIn("--launcher", argv)
+            self.assertNotIn("--source", argv)
+            if expected:
+                self.assertEqual(argv[-2:], expected)
+            self.assertEqual("--cn" in argv, action == "export-pack")
+        with self.assertRaises(ValueError):
+            desktop_backend.command("export-pack", {"output": str(self.root)})
+
+    def test_pack_source_keeps_stale_cn_path_optional_and_is_persisted(self):
+        saved = paths.save_settings({"jp": str(self.jp), "cn": str(self.cn)})
+        paths.save_source("pack")
+        (self.cn / "resources.assets").unlink()
+        saved = paths.save_settings(saved)
+        self.assertEqual(saved["source"], "pack")
+        for action in ("plan", "play", "apply", "finish-update", "inventory"):
+            argv = desktop_backend.command(action, saved)
+            self.assertNotIn("--cn", argv)
+            self.assertEqual(argv[argv.index("--source") + 1], "pack")
+        for action in ("restore", "guarded-start", "check-online", "recover-update"):
+            argv = desktop_backend.command(action, saved)
+            self.assertNotIn("--source", argv)
+            self.assertNotIn("--cn", argv)
+        with patch.object(paths, "_resolve", wraps=paths._resolve) as resolver:
+            paths.detect_settings(saved, include_cn=False)
+            self.assertNotIn("cn", [call.args[0] for call in resolver.call_args_list])
+        with self.assertRaises(ValueError):
+            paths.save_source("bad")
+        self.assertEqual(paths.load_settings()["source"], "pack")
 
     def test_validate_only_action_inputs_with_actual_region_filter(self):
         jp_only = {"jp": str(self.jp.parent.parent), "cn": str(self.root / "missing"), "launcher": ""}

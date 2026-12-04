@@ -8,3 +8,6 @@
 !/*.cmd
 !/tests/
 !/tests/*.py
+
+# Operator-only release instructions and publishing helper.
+/local-maintenance/

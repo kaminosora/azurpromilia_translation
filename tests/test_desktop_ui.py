@@ -4,6 +4,7 @@ import sys
 import time
 import tkinter as tk
 import unittest
+from unittest.mock import patch
 
 from desktop_ui import NAMES, TranslationWindow
 
@@ -13,16 +14,23 @@ class TestBackend:
         self.paths = {"cn": "CN", "jp": "JP", "launcher": ""}
         self.commands = []
         self.mode = "cautious"
+        self.source = "local"
         self.command_settings = []
         self.script = "print('已完成测试', flush=True)"
 
     def load_settings(self):
-        return {**self.paths, "mode": self.mode}
+        return {**self.paths, "mode": self.mode, "source": self.source}
 
     def save_mode(self, value):
         self.mode = value
 
-    def detect_settings(self, current):
+    def save_source(self, value):
+        self.source = value
+
+    def pack_version(self):
+        return "12345"
+
+    def detect_settings(self, current, *, include_cn=True):
         return current.copy()
 
     def save_settings(self, values):
@@ -30,7 +38,7 @@ class TestBackend:
         return self.paths.copy()
 
     def command(self, action, paths):
-        if not paths["jp"]:
+        if not paths["jp"] and action not in ("download-pack", "import-pack", "export-pack"):
             raise ValueError("需要日服目录")
         self.commands.append(action)
         self.command_settings.append(paths.copy())
@@ -118,7 +126,7 @@ class DesktopWindowTest(unittest.TestCase):
         self.assertEqual(self.backend.mode, "cautious")
 
     def test_startup_never_silently_switches_a_saved_installation(self):
-        self.backend.detect_settings = lambda paths: dict(paths, jp="OTHER", launcher="OTHER_LAUNCHER")
+        self.backend.detect_settings = lambda paths, **options: dict(paths, jp="OTHER", launcher="OTHER_LAUNCHER")
         self.app.detect(initial=True)
         self.wait()
         self.assertEqual(self.app.page, "paths")
@@ -128,3 +136,32 @@ class DesktopWindowTest(unittest.TestCase):
         self.wait()
         self.assertEqual(self.app.form()["jp"], "OTHER")
         self.assertEqual(self.app.settings["jp"], "JP")
+
+    def test_import_without_clients_and_failed_download_preserves_preferences(self):
+        self.app.settings = {"jp": "", "launcher": "", "cn": ""}
+        self.app.fill_paths(self.app.settings)
+        self.app.show("packs")
+        self.app.vars["cn"].set("unsaved")
+        self.backend.script = "raise SystemExit(1)"
+        self.button("download-pack").invoke()
+        self.wait()
+        self.assertEqual(self.app.source.get(), "local")
+        self.assertEqual(self.app.page, "log")
+        self.backend.script = "print('资源包已校验')"
+        with patch("desktop_ui.filedialog.askopenfilename", return_value="D:/share/cn-resources.json"):
+            self.button("import-pack").invoke()
+        self.wait()
+        self.assertEqual(self.app.page, "packs")
+        self.assertEqual(self.backend.source, "pack")
+        self.assertIn("12345", self.app.pack_info.get())
+        self.assertEqual(self.app.vars["cn"].get(), "unsaved")
+        self.assertIn("D:/share/cn-resources.json", self.backend.command_settings[-1].values())
+
+    def test_export_uses_selected_folder_without_changing_source(self):
+        self.app.source.set("pack")
+        self.app.select_source()
+        with patch("desktop_ui.filedialog.askdirectory", return_value="D:/share"):
+            self.button("export-pack").invoke()
+        self.wait()
+        self.assertEqual(self.backend.command_settings[-1]["output"], "D:/share")
+        self.assertEqual(self.backend.source, "pack")

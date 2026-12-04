@@ -11,7 +11,8 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, ttk
 
-from paths_config import MODE_NAMES
+from paths_config import MODE_NAMES, SOURCE_NAMES, action_paths
+from translate import PROJECT
 
 
 BG = "#F2F5F5"
@@ -31,7 +32,8 @@ TOOLS = (
     ("apply", "直接替换资源"), ("restore", "还原日服原件"),
     ("recover-update", "意外热更后恢复"),
 )
-NAMES = dict(TOOLS, **{"guarded-start": "还原并启动查更", "play": "替换并启动游玩"})
+NAMES = dict(TOOLS, **{"guarded-start": "还原并启动查更", "play": "替换并启动游玩",
+                       "download-pack": "下载 / 更新", "import-pack": "导入资源包", "export-pack": "导出资源包"})
 PATHS = (("cn", "国服游戏目录"), ("jp", "日服游戏目录"), ("launcher", "日服官方启动器"))
 MODE_HINTS = {
     "cautious": "数字或格式未对齐时保留日文。商城价格、到账数量和地区专属内容使用日服原文。",
@@ -57,6 +59,9 @@ class TranslationWindow:
         self.settings = {key: "" for key, _ in PATHS}
         self.mode = tk.StringVar(master=root, value="cautious")
         self.mode_hint = tk.StringVar(master=root, value=MODE_HINTS["cautious"])
+        self.source = tk.StringVar(master=root, value="local")
+        self.pack_info = tk.StringVar(master=root)
+        self.play_hint = tk.StringVar(master=root)
         self.page = "home"
         self.result = {}
         self.last_line = ""
@@ -83,7 +88,7 @@ class TranslationWindow:
         self.content.rowconfigure(0, weight=1)
         self.content.columnconfigure(0, weight=1)
         self.make_footer()
-        for key, build in (("home", self.make_home), ("tools", self.make_tools),
+        for key, build in (("home", self.make_home), ("packs", self.make_packs), ("tools", self.make_tools),
                            ("paths", self.make_paths), ("log", self.make_log)):
             page = tk.Frame(self.content, bg=BG, padx=self.u(24), pady=self.u(14))
             page.grid(row=0, column=0, sticky="nsew")
@@ -94,9 +99,11 @@ class TranslationWindow:
             saved = backend.load_settings()
             self.settings.update({key: saved.get(key, "") for key, _ in PATHS})
             self.mode.set(saved.get("mode", "cautious"))
+            self.source.set(saved.get("source", "local"))
         except (OSError, ValueError) as exc:
             self.append(f"无法读取已保存的设置：{exc}\n")
         self.mode_hint.set(MODE_HINTS[self.mode.get()])
+        self.update_play_hint()
         self.fill_paths(self.settings)
         self.detect(initial=True)
 
@@ -145,7 +152,7 @@ class TranslationWindow:
     def make_nav(self):
         nav = tk.Frame(self.root, bg=PAPER, padx=self.u(20))
         nav.pack(fill="x")
-        for key, title in (("home", "游玩流程"), ("tools", "资源工具"),
+        for key, title in (("home", "游玩流程"), ("packs", "国服资源"), ("tools", "资源工具"),
                            ("paths", "路径设置"), ("log", "运行记录")):
             slot = tk.Frame(nav, bg=PAPER)
             slot.pack(side="left")
@@ -198,7 +205,7 @@ class TranslationWindow:
         cards = (
             ("01", "让官方检查更新", "进入游戏完成资源检查或热更，随后退出日服游戏和托盘启动器。",
              "guarded-start", "Soft.TButton"),
-            ("02", "应用简中并游玩", "国服有更新时先补齐资源。替换并核对成功后，打开日服官方启动器。",
+            ("02", "应用简中并游玩", "",
              "play", "Action.TButton"),
         )
         for num, title, description, action, style in cards:
@@ -214,10 +221,43 @@ class TranslationWindow:
             words.grid(row=0, column=1, sticky="ew")
             label(words, title, size=12, bold=True).pack(anchor="w")
             desc = label(words, description, size=10, color=MUTED, justify="left")
+            if action == "play":
+                desc.configure(textvariable=self.play_hint)
             desc.pack(fill="x", pady=(self.u(4), 0))
             words.bind("<Configure>", lambda event, text=desc: text.configure(wraplength=max(60, event.width - 2)))
             self.action_button(card, NAMES[action], lambda a=action: self.run(a), style).grid(
                 row=0, column=2, padx=(self.u(12), 0))
+
+    def make_packs(self, page):
+        heading = tk.Frame(page, bg=BG)
+        heading.pack(fill="x")
+        label(heading, "国服资源来源", size=16, bold=True).pack(side="left")
+        options = tk.Frame(heading, bg=BG)
+        options.pack(side="right")
+        for source, title in SOURCE_NAMES.items():
+            choice = ttk.Radiobutton(options, text=title, variable=self.source, value=source,
+                                     command=self.select_source, style="Mode.TRadiobutton", cursor="hand2")
+            choice.pack(side="left")
+            self.controls.append(choice)
+        label(page, "", textvariable=self.pack_info, size=9, color=MUTED).pack(
+            anchor="w", pady=(self.u(3), self.u(8)))
+        body = tk.Frame(page, bg=PAPER, padx=self.u(15), pady=self.u(4), highlightbackground=LINE,
+                        highlightthickness=1)
+        body.pack(fill="x")
+        body.columnconfigure(0, weight=1)
+        actions = (
+            ("download-pack", "从 GitHub 获取最新资源包", "下载并校验完成后自动选用该包。"),
+            ("import-pack", "导入已下载的资源包", "选择与所有分卷放在一起的 cn-resources.json。"),
+            ("export-pack", "打包本机国服资源", "从路径设置中的国服目录导出到自选文件夹。"),
+        )
+        for row, (action, title, detail) in enumerate(actions):
+            words = tk.Frame(body, bg=PAPER)
+            words.grid(row=row, column=0, sticky="ew", pady=self.u(6))
+            label(words, title, size=11, bold=True).pack(anchor="w")
+            label(words, detail, size=9, color=MUTED).pack(anchor="w")
+            self.action_button(body, NAMES[action], lambda a=action: self.run(a),
+                               "Action.TButton" if row == 0 else "Plain.TButton").grid(
+                row=row, column=1, sticky="ew", padx=(self.u(8), 0), pady=self.u(4))
 
     def make_tools(self, page):
         self.mode_heading(page, "资源工具")
@@ -255,8 +295,8 @@ class TranslationWindow:
         bar.pack(fill="x", pady=(self.u(10), 0))
         self.action_button(bar, "保存路径", self.save_paths, "Action.TButton").pack(side="right")
         self.action_button(bar, "自动检测", self.detect).pack(side="right", padx=self.u(8))
-        label(bar, "启动器位于日服游戏旁时可留空。", color=MUTED, size=9).pack(side="left")
-        label(page, "有多份日服时，请在官方启动器中选中这里指定的游戏目录。",
+        label(bar, "使用资源包时可以留空国服目录。", color=MUTED, size=9).pack(side="left")
+        label(page, "启动器位于日服游戏旁时可留空。有多份日服时，请在启动器中选中同一安装。",
               color=MUTED, size=9).pack(anchor="w", pady=(self.u(5), 0))
 
     def make_log(self, page):
@@ -278,6 +318,8 @@ class TranslationWindow:
     def show(self, key):
         self.page = key
         self.pages[key].tkraise()
+        if key == "packs":
+            self.refresh_pack_info()
         for name, (button, rule) in self.tabs.items():
             button.configure(fg=TEAL if key == name else MUTED)
             rule.configure(bg=TEAL if key == name else PAPER)
@@ -349,6 +391,28 @@ class TranslationWindow:
             self.status(f"已选择{MODE_NAMES[mode]}模式，下次生成报告或替换资源时生效。")
         self.mode_hint.set(MODE_HINTS[self.mode.get()])
 
+    def refresh_pack_info(self):
+        try:
+            version = self.backend.pack_version()
+            self.pack_info.set(f"已导入的国服版本　{version}" if version else "尚未导入国服资源包")
+        except (OSError, ValueError, KeyError) as exc:
+            self.pack_info.set(f"资源包状态无法读取：{exc}")
+
+    def update_play_hint(self):
+        self.play_hint.set("使用已导入资源包；有新版本时可在「国服资源」更新。" if self.source.get() == "pack"
+                           else "使用本地国服资源。未安装国服时，可在「国服资源」下载或导入资源包。")
+
+    def select_source(self):
+        try:
+            self.backend.save_source(self.source.get())
+        except (OSError, ValueError) as exc:
+            self.source.set(self.backend.load_settings().get("source", "local"))
+            self.status(str(exc), ERROR)
+            self.append(f"资源来源保存失败：{exc}\n")
+        else:
+            self.status(f"已选用{SOURCE_NAMES[self.source.get()]}。")
+        self.update_play_hint()
+
     def begin(self, action, worker):
         if self.busy:
             return
@@ -373,8 +437,9 @@ class TranslationWindow:
 
     def detect(self, initial=False):
         current = self.form()
+        pack = self.source.get() == "pack"
         def worker():
-            detected = self.backend.detect_settings(current)
+            detected = self.backend.detect_settings(current, include_cn=not (initial and pack))
             different = []
             if initial:
                 for key, saved in current.items():
@@ -390,11 +455,32 @@ class TranslationWindow:
     def run(self, action):
         if self.busy:
             return
-        if self.form() != self.settings:
+        form = self.form()
+        if any(form[key] != self.settings[key] for key in action_paths(action, self.source.get())):
             self.show("paths")
             self.status("请先保存已修改的路径。", ERROR)
             return
-        settings = {**self.settings, "mode": self.mode.get()}
+        settings = {**self.settings, "mode": self.mode.get(), "source": self.source.get()}
+        if action == "export-pack":
+            if not settings["cn"]:
+                self.show("paths")
+                self.status("导出前请先选择并保存国服游戏目录。", ERROR)
+                return
+            output = filedialog.askdirectory(parent=self.root, title="选择国服资源包导出文件夹", mustexist=True)
+            if not output:
+                return
+            settings["output"] = output
+        elif action == "import-pack":
+            bundled_index = PROJECT / "cn-resources" / "cn-resources.json"
+            if not bundled_index.is_file():
+                bundled_index = PROJECT / "cn-resources.json"
+            chosen = filedialog.askopenfilename(parent=self.root, title="选择国服资源包索引",
+                                                initialdir=str(bundled_index.parent) if bundled_index.is_file() else None,
+                                                initialfile=bundled_index.name if bundled_index.is_file() else None,
+                                                filetypes=[("国服资源包索引", "*.json")])
+            if not chosen:
+                return
+            settings["pack"] = chosen
         def worker():
             try:
                 cmd = self.backend.command(action, settings)
@@ -407,7 +493,7 @@ class TranslationWindow:
                 for line in child.stdout:
                     self.messages.put(("line", line))
                 self.messages.put(("done", child.wait()))
-        if action in ("status", "plan", "check-online"):
+        if action in ("status", "plan", "check-online", "download-pack", "import-pack", "export-pack"):
             self.show("log")
         self.begin(action, worker)
 
@@ -446,11 +532,14 @@ class TranslationWindow:
                 if different:
                     self.show("paths")
                     self.status("检测结果与已保存路径不同。已保留原选择，可点击「自动检测」重新查找。")
-                elif not settings.get("jp") or not settings.get("cn"):
+                elif not settings.get("jp"):
                     self.show("paths")
-                    self.status("请补全客户端路径。需要旧备份还原时只需日服。")
+                    self.status("请设置日服游戏目录。导入、下载和导出资源包可在「国服资源」操作。")
+                elif not settings.get("cn") and self.source.get() == "local":
+                    self.show("packs")
+                    self.status("未检测到国服。可在此下载或导入资源包，也可在路径设置中指定国服。")
                 else:
-                    self.status("已识别国服和日服。" if initial else "检测完成，点击「保存路径」后生效。")
+                    self.status("已识别所需的游戏目录。" if initial else "检测完成，点击「保存路径」后生效。")
             elif kind in ("error", "invalid"):
                 self.show("paths" if kind == "invalid" or action == "detect" else "log")
                 self.append(f"操作未完成：{value}\n")
@@ -458,6 +547,10 @@ class TranslationWindow:
             elif value != 0:
                 self.show("log")
                 self.status(f"{NAMES[action]}未完成，请查看运行记录。", ERROR)
+            elif action in ("import-pack", "download-pack"):
+                self.show("packs")
+                self.source.set("pack")
+                self.select_source()
             elif action == "restore" and self.result.get("action") == "version_changed":
                 self.show("log")
                 self.status("版本已变化，请查看残留文件和恢复提示。", ERROR)
