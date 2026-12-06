@@ -32,12 +32,24 @@ def print_missing(result):
             print(f"  {name}" + (f"（{reasons[name]}）" if name in reasons else ""))
 
 
+def print_download_handoff(result):
+    print(f"本次从本地还原 {result['files']} 个无下载冲突的文件。以下分片已交给日服官方续传：")
+    for path in result["pending_downloads"]:
+        print(f"  {path}")
+    if result["missing"]:
+        print("以下原件仍缺失，正在等待官方续传：")
+        for name in result["missing"]:
+            print(f"  {name}")
+    print("请从日服官方启动器进入游戏，让资源检查和下载完成，再退出游戏和托盘启动器。")
+
+
 def ensure_install_allowed(install, finish_update):
     phase = pending_update(install)
     if phase == "preparing":
         raise ValueError("上次更新前准备未完成。请重新执行「仅准备官方更新」，按提示完成还原或官方修复。")
     if phase == "ready" and not finish_update:
         raise ValueError("此安装已进入更新准备状态。完成官方更新并退出游戏和启动器后，请使用「替换并启动游玩」或「更新后仅替换」。")
+    install.check_download_completion(install.load())
 
 
 def finish_if_pending(install, finish_update):
@@ -70,18 +82,7 @@ def prepare_locked(install, state, *, recover):
     closed_game()
     pending_update(install)
     mark(install, "preparing")
-    receipt = install.load()
-    partials = target_partials(install.jp, receipt["entries"]) if receipt else []
-    result = None
-    if partials:
-        rows = install.inspect_files(receipt, backups=False)
-        missing = [row["path"] for row in rows if row["status"] == "missing"]
-        if all(row["status"] in ("original", "missing") for row in rows) and all(
-                target_partials(install.jp, [name]) for name in missing):
-            result = {"action": "official_download_pending" if missing else "official", "files": 0,
-                      "pending_downloads": partials, "missing": missing}
-    if result is None:
-        result = restore_recorded(install, state)
+    result = restore_recorded(install, state)
     if recover and result.get("action") == "version_changed" and (result.get("still_patched") or result.get("missing")):
         from targeted_recovery import recover as recover_current_files
         recovery = recover_current_files(install)
@@ -113,6 +114,7 @@ def show_status(jp, state):
         print("检测到早期启动文字备份，可用「还原日服原件」。" if legacy_exists else "当前日服安装还没有游戏内汉化的操作记录。")
         return
     phases = {"applying": "替换中断，可按同一计划重试或执行「还原日服原件」", "installed": "已完成替换",
+              "awaiting_download": "无下载冲突的原件已还原，等待日服官方续传",
               "restoring": "还原中断，请先重新执行「还原日服原件」", "restored": "已完成还原"}
     print("最近操作：" + phases[phase])
     if phase in ("installed", "applying", "restoring"):

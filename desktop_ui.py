@@ -551,7 +551,7 @@ class TranslationWindow:
                 self.append(value)
                 if value.strip():
                     self.last_line = value.strip()
-                if action == "restore" and value.startswith("还原结果："):
+                if value.startswith(("还原结果：", "更新准备结果：")):
                     try:
                         self.result = json.loads(value.partition("：")[2])
                     except ValueError:
@@ -595,6 +595,9 @@ class TranslationWindow:
             elif action in ("compare-pack", "download-preview", "export-pack", "export-delta"):
                 self.show("packs")
                 self.status(f"{NAMES[action]}已完成。详情见运行记录。")
+            elif self.result.get("action") == "official_download_pending":
+                self.show("log")
+                self.status(f"已从本地还原 {self.result['files']} 个文件。请进入日服官方游戏完成续传。")
             elif action == "restore" and self.result.get("action") == "version_changed":
                 self.show("log")
                 self.status("版本已变化，请查看残留文件和恢复提示。", ERROR)

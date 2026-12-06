@@ -79,7 +79,7 @@ def _verify_header(stream, package, revision):
         raise ValueError(f"清单自报 {internal_pkg}/{internal_rev}，文件名为 {package}/{revision}")
 
 
-def _stamp(path):
+def file_stamp(path):
     stat = path.stat()
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
@@ -87,7 +87,7 @@ def _stamp(path):
 def _verified_hashes(paths, package):
     catalog, hash_file, *markers = paths  # .bytes, .hash and optional .version
     revision = catalog.stem.rsplit("_", 1)[1]
-    before = {path: _stamp(path) for path in paths}
+    before = {path: file_stamp(path) for path in paths}
     sha256, md5 = hashlib.sha256(), hashlib.md5()
     with catalog.open("rb") as stream:
         try:
@@ -107,7 +107,7 @@ def _verified_hashes(paths, package):
         if raw.strip() != revision.encode("ascii"):
             raise ValueError(f"版本指示文件的内容与清单版本 {revision} 不一致：{marker}")
         result[marker] = hashlib.sha256(raw).hexdigest()
-    if any(_stamp(path) != previous for path, previous in before.items()):
+    if any(file_stamp(path) != previous for path, previous in before.items()):
         raise ValueError(f"读取期间资源清单已变化，请完成更新后重试：{catalog}")
     return result, before
 
@@ -136,15 +136,15 @@ def catalog_hashes(data_dir, region="JP"):
             hashes.update(found)
             stamps.update(seen)
     if (any(_selection(data_dir, pkg, layer) != paths for (pkg, layer), paths in chosen.items())
-            or any(_stamp(path) != previous for path, previous in stamps.items())):
+            or any(file_stamp(path) != previous for path, previous in stamps.items())):
         raise ValueError(f"{region} 在核对期间更新了资源清单，请完成更新后重试")
     return {p.relative_to(data_dir).as_posix(): hashes[p] for p in sorted(hashes)}
 
 
-def target_partials(data_dir, entries):
-    """Return unfinished downloads for planned packs, relative to the *_Data directory."""
+def download_snapshot(data_dir, entries):
+    """Capture each registered target's partial downloads without reading their payloads."""
     data_dir = Path(data_dir)
-    conflicts = set()
+    downloads = {}
     for entry in entries:
         name = entry["path"] if isinstance(entry, dict) else str(entry)
         name = name.replace("\\", "/")
@@ -156,9 +156,16 @@ def target_partials(data_dir, entries):
         folder = data_dir / ".res" / (match["builtin"] or match["cache"]) / "TempFiles"
         for suffix in (".part", ".r.part"):
             path = folder / (match["stem"] + suffix)
-            if path.exists():
-                conflicts.add(path.relative_to(data_dir).as_posix())
-    return sorted(conflicts)
+            try:
+                stamp = file_stamp(path)
+            except FileNotFoundError:
+                continue
+            downloads.setdefault(name, {})[path.relative_to(data_dir).as_posix()] = stamp
+    return downloads
+
+
+def target_partials(data_dir, entries):
+    return sorted({path for group in download_snapshot(data_dir, entries).values() for path in group})
 
 
 def ensure_no_target_downloads(data_dir, entries):

@@ -1,6 +1,7 @@
 """Install a versioned local resource plan and restore its verified original files."""
 
 import argparse
+from functools import partial
 import hashlib
 import json
 import os
@@ -12,7 +13,7 @@ import sys
 import tempfile
 
 from translate import DEFAULTS, PROJECT, atomic_write, closed_game, data_dir, exclusive
-from version_preflight import ensure_no_target_downloads
+from version_preflight import download_snapshot, ensure_no_target_downloads, file_stamp
 
 
 PKG = r"[a-z0-9_]+_package"
@@ -248,7 +249,8 @@ class NativeInstallation:
         if not self.receipt.exists():
             return None
         r = json.loads(self.receipt.read_bytes())
-        require(r.get("installation") == self.location and r.get("phase") in ("applying", "installed", "restoring", "restored"),
+        require(r.get("installation") == self.location and r.get("phase") in
+                ("applying", "installed", "restoring", "awaiting_download", "restored"),
                 "原生补丁备份记录损坏或属于其他安装")
         r["entries"] = checked_entries(r)
         r["manifests"] = checked_manifests(r["manifests"])
@@ -257,6 +259,10 @@ class NativeInstallation:
         require(isinstance(previous, dict) and set(previous) <= {e["path"] for e in r["entries"]} and
                 all(isinstance(v, str) and SHA256.fullmatch(v) for v in previous.values()), "中断恢复记录无效")
         r["previous"] = previous
+        waiting = r.get("download_targets", [])
+        require(isinstance(waiting, list) and all(isinstance(name, str) for name in waiting) and
+                set(waiting) <= {item["path"] for item in r["entries"]} and
+                (r["phase"] != "awaiting_download" or waiting), "原版下载交接记录无效")
         return r
 
     def same_version(self, receipt):
@@ -308,9 +314,29 @@ class NativeInstallation:
         require(not residual, "旧版本仍有补丁文件，请先运行「意外热更后恢复」核对本机备份，再生成或安装新版。"
                 "已保留旧操作记录，受影响路径：" + "、".join(residual))
 
-    def commit_files(self, receipt, sources, field, *, missing=()):
+    def check_download_completion(self, receipt):
+        if receipt:
+            ensure_no_target_downloads(self.jp, receipt["entries"])
+            waiting = receipt.get("download_targets", [])
+            if waiting:
+                if not self.same_version(receipt):
+                    from targeted_recovery import check_current_downloads
+                    check_current_downloads(self, receipt)
+                    return
+                originals = {item["path"]: item["original_sha256"] for item in receipt["entries"]}
+                for name in waiting:
+                    current = target_digest(self.jp, name)
+                    require(current == originals[name],
+                            f"此前交给官方续传的原件尚未到位：{name}。请先执行「意外热更后恢复」，"
+                            "并通过日服官方客户端完成资源更新，再退出游戏和启动器。")
+
+    def commit_files(self, receipt, sources, field, *, missing=(), deferred=None, check_downloads=None):
+        deferred = deferred or {}
+        check_downloads = check_downloads or partial(ensure_no_target_downloads, self.jp, receipt["entries"])
         for item in receipt["entries"]:
             name = item["path"]
+            if name in deferred:
+                continue
             before = target_digest(self.jp, name)
             allowed = {item["original_sha256"], item["patched_sha256"], receipt["previous"].get(name)}
             if name in missing:
@@ -325,19 +351,21 @@ class NativeInstallation:
                 require(self.same_version(receipt), "提交期间版本清单发生变化，操作已停止")
                 require(target_digest(self.jp, name) == before, f"提交期间目标发生变化：{name}")
                 closed_game()
-                ensure_no_target_downloads(self.jp, [name])
+                check_downloads()
 
             copy_atomically(sources[name], self.jp / name, item[field], verify, create_only=before is None)
-        self.verify_result(receipt, field)
+        self.verify_result(receipt, field, deferred=deferred, check_downloads=check_downloads)
 
-    def verify_result(self, receipt, field):
-        ensure_no_target_downloads(self.jp, receipt["entries"])
+    def verify_result(self, receipt, field, *, deferred=None, check_downloads=None):
+        deferred = deferred or {}
+        check_downloads = check_downloads or partial(ensure_no_target_downloads, self.jp, receipt["entries"])
+        check_downloads()
         for item in receipt["entries"]:
             name = item["path"]
-            require(target_digest(self.jp, name) == item[field],
+            require(target_digest(self.jp, name) == deferred.get(name, item[field]),
                     f"整批提交后复核发现文件又被更改：{name}")
         require(self.same_version(receipt), "操作期间游戏已更新，请检查客户端状态")
-        ensure_no_target_downloads(self.jp, receipt["entries"])
+        check_downloads()
 
     def restore(self):
         r = self.load()
@@ -354,6 +382,9 @@ class NativeInstallation:
         sources = {}
         pending = []
         missing = set()
+        downloads = download_snapshot(self.jp, r["entries"])
+        deferred = {}
+        backup_stamps = {}
         for item in r["entries"]:
             name = item["path"]
             current = target_digest(self.jp, name)
@@ -363,19 +394,52 @@ class NativeInstallation:
             else:
                 require(current in (item["patched_sha256"], item["original_sha256"], r["previous"].get(name)),
                         f"当前文件与本工具记录不同，未还原任何资源：{name}")
-            if current != item["original_sha256"]:
-                pending.append(name)
-                require(sources[name].is_file() and digest(sources[name]) == item["original_sha256"],
+            if downloads or current != item["original_sha256"]:
+                source = sources[name]
+                require(source.is_file(), f"还原需要的原版备份缺失或校验失败：{name}")
+                if downloads:
+                    backup_stamps[source] = file_stamp(source)
+                require(digest(source) == item["original_sha256"],
                         f"还原需要的原版备份缺失或校验失败：{name}")
-        if pending:
+            if name in downloads:
+                require(current is None or current == item["original_sha256"],
+                        f"未完成的热更下载与仍在使用的补丁冲突：{name}。请保留分片和原件备份，"
+                        "从日服官方启动器续传，完成后退出游戏及托盘启动器，再执行「意外热更后恢复」。")
+                deferred[name] = current
+            elif current != item["original_sha256"]:
+                pending.append(name)
+
+        def check_downloads():
+            if downloads:
+                require(all(path.is_file() and file_stamp(path) == stamp for path, stamp in backup_stamps.items()),
+                        "还原期间原版备份发生变化，已停止写入。请核对原件备份后重试。")
+                require(download_snapshot(self.jp, r["entries"]) == downloads,
+                        "还原期间下载分片发生变化，已停止写入。请退出游戏及托盘启动器，重新准备官方更新。")
+            else:
+                ensure_no_target_downloads(self.jp, r["entries"])
+
+        if pending or downloads:
             closed_game()
-            ensure_no_target_downloads(self.jp, r["entries"])
+            require(self.same_version(r), "还原预检期间版本清单发生变化，已停止写入")
+            check_downloads()
             r["phase"] = "restoring"
+            if downloads:
+                r["download_targets"] = sorted(deferred)
             self.journal(r)
-            self.commit_files(r, sources, "original_sha256", missing=missing)
+            self.commit_files(r, sources, "original_sha256", missing=missing, deferred=deferred,
+                              check_downloads=check_downloads)
         else:
             self.verify_result(r, "original_sha256")
+        if downloads:
+            closed_game()
+            check_downloads()
+            r.update(phase="awaiting_download", previous={})
+            self.journal(r)
+            return {"action": "official_download_pending", "files": len(pending),
+                    "pending_downloads": sorted({path for parts in downloads.values() for path in parts}),
+                    "missing": sorted(missing.intersection(deferred))}
         r.update(phase="restored", previous={})
+        r.pop("download_targets", None)
         self.journal(r)
         return {"action": "restored" if pending else "official", "files": len(pending)}
 
@@ -400,12 +464,13 @@ class NativeInstallation:
         version = identity(self.jp, entries, declared)
         check_plan_version(version, declared)
         old = self.load()
+        self.check_download_completion(old)
         old_entries = {}
         previous = {}
         previous_version = old is not None and not self.same_version(old)
         if previous_version:
             self.check_old_version(old, planned_originals)
-        elif old and old["phase"] == "restored":
+        elif old and old["phase"] in ("restored", "awaiting_download"):
             # An official check can remove a formerly patched target after our
             # last restore. Carry the protected baseline into the new receipt.
             old_entries = {item["path"]: item for item in old["entries"] if item["path"] not in planned_originals
@@ -460,7 +525,12 @@ class NativeInstallation:
         pending = [i["path"] for i in entries if current[i["path"]] != i["patched_sha256"]]
         if pending:
             closed_game()
-        ensure_no_target_downloads(self.jp, entries)
+        # A newer stage can drop a target that the old receipt still hands to the downloader.
+        watched = {item["path"] for item in entries}
+        if old:
+            watched.update(item["path"] for item in old["entries"])
+        check_downloads = partial(ensure_no_target_downloads, self.jp, watched)
+        check_downloads()
         for item in entries:
             name = item["path"]
             backup = self.backup(item)
@@ -472,13 +542,14 @@ class NativeInstallation:
         r = {"schema": 1, "installation": self.location, "phase": "applying", "entries": entries, "plan_id": plan_id, "mode": mode,
              "previous": previous, "manifests": declared, "identity": version, "versions": plan.get("versions")}
         require(self.same_version(r), "备份期间游戏发生更新，未写入游戏")
-        ensure_no_target_downloads(self.jp, entries)
+        self.check_download_completion(old)
+        check_downloads()
         if previous_version:
             self.check_old_version(old, planned_originals)
             self.archive(old)
         self.journal(r)
         try:
-            self.commit_files(r, sources, "patched_sha256", missing=missing)
+            self.commit_files(r, sources, "patched_sha256", missing=missing, check_downloads=check_downloads)
         except (ValueError, OSError) as exc:
             try:
                 restored = self.restore()

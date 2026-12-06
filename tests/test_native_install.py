@@ -378,22 +378,20 @@ class NativeTransactionTests(unittest.TestCase):
         self.assertEqual(self.restore()["files"], 3)
         self.check(self.originals)
 
-    def test_missing_with_bad_backup_or_partial_stops_before_first_restore(self):
+    def test_bad_backup_of_deferred_target_stops_before_first_restore(self):
         self.install()
         name = self.names[1]
         (self.jp / name).unlink()
         partial = self.jp / ".res/raw_base_package/TempFiles/abc.part"
         partial.parent.mkdir()
         partial.touch()
-        with self.assertRaisesRegex(ValueError, "未完成的热更下载"):
-            self.restore()
-        partial.unlink()
         install = self.installation()
         install.backup(install.load()["entries"][1]).write_bytes(b"damaged")
         with self.assertRaisesRegex(ValueError, "备份缺失或校验失败"):
             self.restore()
         self.assertEqual((self.jp / self.names[0]).read_bytes(), self.contents[self.names[0]])
         self.assertFalse((self.jp / name).exists())
+        self.assertTrue(partial.exists())
 
     def test_missing_file_that_appears_after_last_guard_is_not_replaced(self):
         self.install()
@@ -415,7 +413,7 @@ class NativeTransactionTests(unittest.TestCase):
         self.assertEqual(self.restore()["files"], 2)
         self.check(self.originals)
 
-    def test_paused_download_can_resume_for_its_own_missing_target_only(self):
+    def test_only_missing_targets_with_their_own_download_are_deferred(self):
         import update_workflow
         self.install()
         self.restore()
@@ -426,9 +424,11 @@ class NativeTransactionTests(unittest.TestCase):
         other.write_bytes(b"other download")
         view = self.installation()
         with patch.object(update_workflow, "closed_game"):
-            with self.assertRaisesRegex(ValueError, "官方启动器续传"):
-                update_workflow.prepare_update(self.jp, self.state, recover=True)
-            self.assertEqual(update_workflow.pending_update(view), "preparing")
+            recovered = update_workflow.prepare_update(self.jp, self.state, recover=True)
+            self.assertEqual(recovered["files"], 1)
+            self.assertFalse(recovered["missing"])
+            self.assertEqual((self.jp / name).read_bytes(), self.originals[name])
+            (self.jp / name).unlink()
             own = self.jp / ".res/raw_base_package/TempFiles/abc.part"
             own.parent.mkdir()
             own.write_bytes(b"official partial")
@@ -442,20 +442,48 @@ class NativeTransactionTests(unittest.TestCase):
         self.assertEqual(own.read_bytes(), b"official partial")
         self.assertEqual(update_workflow.pending_update(view), "ready")
 
-    def test_paused_download_cannot_hand_off_other_patched_files_as_restored(self):
+    def test_prepare_restores_32_patches_while_a_missing_target_waits_for_its_download(self):
         import update_workflow
+        for i in range(30):
+            name = f".res/raw_base_package/BundleFiles/example{i}.r"
+            self.names.append(name)
+            self.originals[name] = f"original {i}".encode()
+            (self.jp / name).write_bytes(self.originals[name])
+        self.contents = self.prepare(1, self.names)
         self.install()
         name = self.names[1]
         (self.jp / name).unlink()
         part = self.jp / ".res/raw_base_package/TempFiles/abc.part"
         part.parent.mkdir()
         part.write_bytes(b"official partial")
-        with patch.object(update_workflow, "closed_game"), self.assertRaisesRegex(ValueError, "官方启动器续传"):
-            update_workflow.prepare_update(self.jp, self.state, recover=True)
-        self.assertEqual(update_workflow.pending_update(self.installation()), "preparing")
-        self.assertEqual(self.installation().load()["phase"], "installed")
+        with patch.object(update_workflow, "closed_game"):
+            result = update_workflow.prepare_update(self.jp, self.state, recover=True)
+        self.assertEqual(result["files"], 32)
+        self.assertEqual(result["action"], "official_download_pending")
+        self.assertEqual(result["missing"], [name])
+        self.assertEqual(update_workflow.pending_update(self.installation()), "ready")
+        receipt = self.installation().load()
+        self.assertEqual(receipt["phase"], "awaiting_download")
+        self.assertEqual(receipt["download_targets"], [name])
+        self.assertEqual(len(receipt["entries"]), 33)
         self.assertEqual(part.read_bytes(), b"official partial")
-        self.assertEqual((self.jp / self.names[0]).read_bytes(), self.contents[self.names[0]])
+        self.assertFalse((self.jp / name).exists())
+        for target in self.names:
+            if target != name:
+                self.assertEqual((self.jp / target).read_bytes(), self.originals[target])
+        self.assertEqual(self.restore()["files"], 0)
+        # Even a newly generated plan dropping the deferred pack must wait.
+        self.prepare(2, [self.names[0]])
+        for retry_apply in (lambda: native.apply(self.jp, self.stage, self.state, finish_update=True),
+                            lambda: self.installation().apply(self.stage)):
+            with self.assertRaisesRegex(ValueError, "未完成的热更下载"):
+                retry_apply()
+        part.unlink()
+        with self.assertRaisesRegex(ValueError, "原件尚未到位"):
+            native.apply(self.jp, self.stage, self.state, finish_update=True)
+        (self.jp / name).write_bytes(self.originals[name])
+        self.assertEqual(native.apply(self.jp, self.stage, self.state, finish_update=True)["action"], "applied")
+        self.assertIsNone(update_workflow.pending_update(self.installation()))
 
     def test_download_starting_during_version_check_prevents_current_write(self):
         self.install()
@@ -471,6 +499,50 @@ class NativeTransactionTests(unittest.TestCase):
         with patch.object(view, "same_version", side_effect=start_download), self.assertRaisesRegex(ValueError, "未完成的热更下载"):
             view.commit_files(receipt, sources, "original_sha256")
         self.assertEqual((self.jp / self.names[1]).read_bytes(), self.contents[self.names[1]])
+
+    def test_split_restore_stops_if_held_download_changes_then_resumes_only_remaining_files(self):
+        import update_workflow
+        self.install()
+        (self.jp / self.names[1]).unlink()
+        part = self.jp / ".res/raw_base_package/TempFiles/abc.part"
+        part.parent.mkdir()
+        part.write_bytes(b"download")
+        copy = native.copy_atomically
+        def start_download_again(source, dest, expected, guard, **options):
+            if dest == self.jp / self.names[2]:
+                part.write_bytes(b"official download advanced")
+            copy(source, dest, expected, guard, **options)
+        with patch.object(update_workflow, "closed_game"):
+            with patch.object(native, "copy_atomically", side_effect=start_download_again), self.assertRaisesRegex(
+                    ValueError, "下载分片发生变化"):
+                update_workflow.prepare_update(self.jp, self.state, recover=True)
+            self.assertEqual(update_workflow.pending_update(self.installation()), "preparing")
+            self.assertEqual(self.installation().load()["phase"], "restoring")
+            self.assertEqual((self.jp / self.names[0]).read_bytes(), self.originals[self.names[0]])
+            self.assertEqual((self.jp / self.names[2]).read_bytes(), self.contents[self.names[2]])
+            result = update_workflow.prepare_update(self.jp, self.state, recover=True)
+        self.assertEqual(result["files"], 1)
+        self.assertEqual(result["missing"], self.names[1:2])
+        self.assertEqual(part.read_bytes(), b"official download advanced")
+
+    def test_split_restore_stops_if_already_checked_backup_changes(self):
+        self.install()
+        (self.jp / self.names[1]).unlink()
+        part = self.jp / ".res/raw_base_package/TempFiles/abc.part"
+        part.parent.mkdir()
+        part.touch()
+        view = self.installation()
+        held = view.backup(view.load()["entries"][1])
+        copy = native.copy_atomically
+        def corrupt_backup(source, dest, expected, guard, **options):
+            held.write_bytes(b"changed backup")
+            copy(source, dest, expected, guard, **options)
+        with patch.object(native, "copy_atomically", side_effect=corrupt_backup), self.assertRaisesRegex(
+                ValueError, "原版备份发生变化"):
+            self.restore()
+        self.assertEqual((self.jp / self.names[0]).read_bytes(), self.contents[self.names[0]])
+        self.assertFalse((self.jp / self.names[1]).exists())
+        self.assertTrue(part.exists())
 
     def test_mismatched_catalog_or_new_partial_catalog_invalidates_stage(self):
         self.manifest.with_suffix(".bytes").write_bytes(b"partially replaced catalog")
@@ -503,7 +575,7 @@ class NativeTransactionTests(unittest.TestCase):
             self.install()
         self.check(self.originals)
 
-    def test_zero_change_apply_and_restore_reject_matching_pending_download(self):
+    def test_zero_change_apply_waits_and_restore_hands_off_matching_pending_download(self):
         self.install()
         partial = self.jp / ".res/raw_base_package/TempFiles/abc.part"
         partial.parent.mkdir()
@@ -514,8 +586,10 @@ class NativeTransactionTests(unittest.TestCase):
         partial.unlink()
         self.restore()
         partial.touch()
-        with self.assertRaisesRegex(ValueError, "未完成的热更下载"):
-            self.restore()
+        result = self.restore()
+        self.assertEqual(result["action"], "official_download_pending")
+        self.assertEqual(result["files"], 0)
+        self.assertFalse(result["missing"])
         self.check(self.originals)
 
     def test_final_verification_rechecks_download_in_unchanged_target(self):

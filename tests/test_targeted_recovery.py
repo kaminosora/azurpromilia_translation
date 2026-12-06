@@ -72,6 +72,7 @@ class TargetedRecoveryTests(unittest.TestCase):
             self.assertEqual(Path(group["catalog"]).parent, self.jp / ".res" / self.package / "ManifestFiles")
             for filename, name in group["targets"].items():
                 if filename == "retired.r":
+                    records[name] = {"absent": True}
                     continue
                 raw = b"official changed" if filename == "changed.r" else self.original[name]
                 records[name] = {"size": len(raw), "crc": zlib.crc32(raw)}
@@ -100,6 +101,48 @@ class TargetedRecoveryTests(unittest.TestCase):
         self.assertEqual(result["still_patched"], self.names[1:4])
         self.assertEqual(result["missing"], self.names[-1:])
         self.assertFalse((self.jp / self.names[-1]).exists())
+        self.records.assert_not_called()
+
+    def test_cross_version_resume_requires_confirmed_retirement_or_current_official_bytes(self):
+        retired, changed = self.names[2:4]
+        (self.jp / retired).unlink()
+        (self.jp / changed).write_bytes(b"official changed")
+        receipt = self.install.load()
+        receipt["phase"] = "awaiting_download"
+        receipt["download_targets"] = [retired, changed]
+        old = f".res/{self.package}/ManifestFiles/0release_{self.package}_1.hash"
+        receipt["identity"]["revisions"] = [old]
+        self.install.journal(receipt)
+        self.install.check_download_completion(self.install.load())
+        self.assertFalse((self.jp / retired).exists())
+        (self.jp / changed).write_bytes(b"unverified bytes")
+        with self.assertRaisesRegex(ValueError, "未通过新版官方"):
+            self.install.check_download_completion(receipt)
+        (self.jp / changed).write_bytes(b"official changed")
+        receipt["identity"]["revisions"] = [old.replace("_1.hash", "_2.hash")]
+        with self.assertRaisesRegex(ValueError, "无法确认续传资源或其退役状态"):
+            self.install.check_download_completion(receipt)
+
+    def test_ambiguous_or_unavailable_current_catalog_never_confirms_retirement(self):
+        name = self.names[2]
+        (self.jp / name).unlink()
+        receipt = self.install.load()
+        receipt["download_targets"] = [name]
+        old = f".res/{self.package}/ManifestFiles/0release_{self.package}_1.hash"
+        receipt["identity"]["revisions"] = [old]
+        self.records.side_effect = None
+        self.records.return_value = {name: None}
+        with self.assertRaisesRegex(ValueError, "当前同层官方清单无法确认"):
+            self.install.check_download_completion(receipt)
+        self.records.side_effect = ValueError("offline reader unavailable")
+        with self.assertRaisesRegex(ValueError, "offline reader unavailable"):
+            self.install.check_download_completion(receipt)
+        folder = self.jp / ".res" / self.package / "ManifestFiles"
+        for path in folder.iterdir():
+            path.unlink()
+        self.records.reset_mock()
+        with self.assertRaisesRegex(ValueError, "当前同层官方清单无法确认"):
+            self.install.check_download_completion(receipt)
         self.records.assert_not_called()
 
     def test_missing_reader_or_bad_backup_skips_independent_files(self):

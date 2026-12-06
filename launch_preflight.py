@@ -1,11 +1,12 @@
 """Hand off to the installed official launcher after preparing the local resources."""
 
+import json
 import subprocess
 
 from native_install import NativeInstallation
 from paths_config import resolve_launcher
 from translate import closed_game, exclusive
-from update_workflow import prepare_locked, print_missing
+from update_workflow import prepare_locked, print_download_handoff, print_missing
 
 
 def open_launcher(exe):
@@ -51,8 +52,8 @@ def run(jp, state, *, launch, launcher=None):
         elif result["action"] == "no_backup":
             print("此路径没有本工具的补丁记录。")
         elif result["action"] == "official_download_pending":
-            print("有日服原件等待官方续传，已保留未完成的下载。请进入官方客户端完成下载。")
-            print_missing(result)
+            print("更新准备结果：" + json.dumps(result, ensure_ascii=False))
+            print_download_handoff(result)
         else:
             print(f"已确认本工具登记的目标为原版，本次从本地还原 {result.get('files', 0)} 个文件。")
         open_launcher(exe)

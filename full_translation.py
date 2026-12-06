@@ -354,8 +354,7 @@ def main(argv=None):
         if result["action"] == "no_backup":
             print("没有本工具登记的补丁。可运行官方更新，整个客户端的完整性请以官方检查为准。")
         elif result["action"] == "official_download_pending":
-            print("有日服原件等待官方续传，已保留未完成的下载。请进入官方客户端完成下载。")
-            update_workflow.print_missing(result)
+            update_workflow.print_download_handoff(result)
         elif result["action"] == "version_changed":
             restored = result.get("targeted_recovery", {}).get("files", 0)
             print(f"已按当前清单定点恢复 {restored} 个文件，剩余已知旧补丁 0 个。")
@@ -376,6 +375,8 @@ def main(argv=None):
             print("清单已更新，当前已无可识别的旧补丁残留。")
         elif result["action"] == "restored":
             print("还原完成，已复核原版文件摘要。")
+        elif result["action"] == "official_download_pending":
+            update_workflow.print_download_handoff(result)
         elif result["action"] == "official":
             print("当前文件已经是记录中的原版。")
         return

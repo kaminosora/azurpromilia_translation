@@ -106,6 +106,18 @@ class DesktopWindowTest(unittest.TestCase):
         self.assertEqual(self.app.page, "log")
         self.assertIn("版本已变化", self.app.footer.cget("text"))
 
+    def test_restore_buttons_distinguish_official_handoff_from_completion(self):
+        for action, prefix in (("guarded-start", "更新准备结果"), ("restore", "还原结果")):
+            with self.subTest(action=action):
+                line = prefix + '：{"action":"official_download_pending","files":32}'
+                self.backend.script = f"print({line!r}); print('TempFiles/test.r.part')"
+                self.button(action).invoke()
+                self.wait()
+                self.assertEqual(self.app.page, "log")
+                self.assertIn("32 个文件", self.app.footer.cget("text"))
+                self.assertIn("续传", self.app.footer.cget("text"))
+                self.assertIn("test.r.part", self.app.log.get("1.0", "end"))
+
     def test_mode_selection_is_shared_and_does_not_save_pending_paths(self):
         def choices(title):
             return [control for control in self.app.controls if control.winfo_class() == "TRadiobutton"

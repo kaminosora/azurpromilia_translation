@@ -52,15 +52,17 @@ class UpdateWorkflowTests(unittest.TestCase):
         self.assertEqual(result['targeted_recovery']['files'], 1)
         self.assertEqual(workflow.pending_update(self.install), 'ready')
 
-    def test_original_files_can_be_handed_to_official_updater_with_paused_download(self):
-        with patch.object(NativeInstallation, 'load', return_value={'entries': [{'path': 'resources.assets'}]}), \
-             patch.object(workflow, 'target_partials', return_value=['.res/test/TempFiles/bundle.part']), \
-             patch.object(NativeInstallation, 'inspect_files', return_value=[{'status': 'original'}]), \
-             patch.object(NativeInstallation, 'restore') as restore:
-            result = workflow.prepare_update(self.jp, self.state)
-        self.assertEqual(result['action'], 'official')
-        self.assertTrue(result['pending_downloads'])
-        restore.assert_not_called()
+    def test_handoff_reports_actual_restorations_and_downloads_still_needed(self):
+        result = {'action': 'official_download_pending', 'files': 32, 'missing': ['folder/missing.r'],
+                  'pending_downloads': ['folder/missing.part', 'folder/other.part']}
+        with patch.object(NativeInstallation, 'restore', return_value=result):
+            self.assertEqual(workflow.prepare_update(self.jp, self.state), result)
+        with redirect_stdout(io.StringIO()) as output:
+            workflow.print_download_handoff(result)
+        self.assertIn('还原 32 个', output.getvalue())
+        for name in result['missing'] + result['pending_downloads']:
+            self.assertIn(name, output.getvalue())
+        self.assertEqual(workflow.pending_update(self.install), 'ready')
 
     def test_launch_with_unknown_update_requires_completed_preparation(self):
         name = 'AZUPRO_JP_Gamelauncher'

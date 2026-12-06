@@ -15,13 +15,19 @@ $outputMap = @{}
 foreach ($group in $p.groups) {
     $mf = [AzurPromiliaJP2TC.Core.YooManifest]::ParseFile($group.catalog)
     if ($mf.PackageName -cne $group.package) { throw 'Wrong recovery catalog package' }
+    if ($null -eq $mf.Packs) { throw 'Recovery catalog has no pack table' }
+    $names = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $group.targets.GetEnumerator()) {
+        $names.Add($entry.Key, $entry.Value)
+        $outputMap[$entry.Value] = @{absent = $true}
+    }
     foreach ($pack in $mf.Packs) {
-        if (!$group.targets.ContainsKey($pack.Name)) { continue }
-        $target = $group.targets[$pack.Name]
-        if ($outputMap.ContainsKey($target)) {
-            $outputMap[$target] = $null
-        } else {
+        if (!$names.ContainsKey($pack.Name)) { continue }
+        $target = $names[$pack.Name]
+        if ($outputMap[$target] -and $outputMap[$target].ContainsKey('absent')) {
             $outputMap[$target] = @{size = $pack.Size; crc = [uint32]$pack.Crc}
+        } else {
+            $outputMap[$target] = $null
         }
     }
 }
@@ -39,7 +45,7 @@ def pack_records(groups):
     return local_catalog.reader_command(PACK_RECORDS, {"groups": list(groups.values())}, offline=True)
 
 
-def current_proofs(jp, names, hashes, *, errors=None):
+def current_proofs(jp, names, hashes, *, errors=None, absent_catalogs=None):
     """Map physical destinations to the size/checksum for exactly this layer and filename."""
     proofs = {}
     groups = {}
@@ -70,15 +76,20 @@ def current_proofs(jp, names, hashes, *, errors=None):
                 for name in group["targets"].values():
                     errors[name] = str(exc)
             records = {}
-        for name, record in records.items():
-            if record:
-                proofs[name] = ("crc32", int(record["size"]), int(record["crc"]))
+        for catalog, group in groups.items():
+            for name in group["targets"].values():
+                record = records.get(name)
+                if record == {"absent": True}:
+                    if absent_catalogs is not None:
+                        absent_catalogs[name] = catalog
+                elif record:
+                    proofs[name] = ("crc32", int(record["size"]), int(record["crc"]))
     return proofs
 
 
-def matches_backup(path, item, proof):
+def matches_official_file(path, proof):
     algorithm, size, expected = proof
-    if not path.is_file() or path.stat().st_size != size or digest(path) != item["original_sha256"]:
+    if not path.is_file() or path.stat().st_size != size:
         return False
     if algorithm == "crc64":
         return crc64xz(path.read_bytes()) == expected
@@ -87,6 +98,50 @@ def matches_backup(path, item, proof):
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             crc = zlib.crc32(block, crc)
     return crc == expected
+
+
+def matches_backup(path, item, proof):
+    return matches_official_file(path, proof) and digest(path) == item["original_sha256"]
+
+
+def changed_catalog(catalog, hashes, identity):
+    """Retirement needs a newer same-family revision, or republished bytes at that revision."""
+    family, revision = catalog[:-len(".bytes")].rsplit("_", 1)
+    previous = []
+    for name in identity.get("revisions", []):
+        stem = name.rsplit(".", 1)[0]
+        old_family, _, old_revision = stem.rpartition("_")
+        if old_family == family and old_revision.isdigit():
+            previous.append(int(old_revision))
+    if not previous:
+        return False
+    if int(revision) != max(previous):
+        return int(revision) > max(previous)
+    for path in (catalog, catalog[:-len(".bytes")] + ".hash"):
+        old_digest = identity.get("hashes", {}).get(path)
+        if old_digest and path in hashes and hashes[path] != old_digest:
+            return True
+    return False
+
+
+def check_current_downloads(install, receipt):
+    """Independently check finished downloads or retirement in the current authoritative layer."""
+    names = receipt["download_targets"]
+    guidance = "请从日服官方客户端完成资源检查，退出游戏和托盘启动器后执行「意外热更后恢复」再重试。"
+    try:
+        evidence = snapshot(install.jp)
+        absent_catalogs = {}
+        proofs = current_proofs(install.jp, names, evidence, absent_catalogs=absent_catalogs)
+        for name in names:
+            if name in absent_catalogs and changed_catalog(absent_catalogs[name], evidence, receipt["identity"]):
+                continue
+            require(name in proofs, f"当前同层官方清单无法确认续传资源或其退役状态：{name}")
+            require(matches_official_file(local_path(install.jp, name), proofs[name]),
+                    f"续传文件未通过新版官方大小或校验值核验：{name}")
+        require(snapshot(install.jp) == evidence, "核验下载完成状态期间官方清单发生变化")
+        ensure_no_target_downloads(install.jp, receipt["entries"])
+    except (OSError, ValueError, KeyError) as exc:
+        raise ValueError(f"尚未核实新版的官方续传结果。{exc}。{guidance}") from exc
 
 
 def recover(install):
