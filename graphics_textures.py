@@ -6,7 +6,8 @@ import struct
 import tempfile
 from pathlib import Path
 
-from graphics_fitted_titles import fit_mailbox_pixels
+from graphics_fitted_titles import (MAILBOX, MAINSTORY, MAINSTORY_MARGIN_BLOCKS,
+                                   fit_mailbox_pixels, fit_mainstory_pixels)
 from graphics_reviewed import (HOME_CN, HOME_JP, HOME_NAMES, HOME_SPRITES, STANDALONE, SURVEY_COMPONENTS,
                                banner_is_current, compact_banner, retained_outcome, segment_reader)
 from local_catalog import _manifest, reader_command
@@ -163,6 +164,26 @@ def _verify_sprite_metadata(target, candidate):
             raise ValueError("日服精灵的序列化版本、平台、类型树或对象元数据发生变化")
 
 
+def _fit_slot_pixels(suffix, jp_segment, cn_segment, donor, pixels):
+    if suffix == MAINSTORY:
+        result = fit_mainstory_pixels(suffix, jp_segment, cn_segment, donor, pixels)
+        if result is not None:
+            compact, changed = result
+            return compact, {"alpha_exact": True, "visible_rgb_exact": True,
+                             "hidden_rgb_changed_pixels": changed, "protected_margin_pixels": 4 * MAINSTORY_MARGIN_BLOCKS}
+    elif suffix == MAILBOX:
+        result = fit_mailbox_pixels(suffix, jp_segment, cn_segment, donor, pixels)
+        if result is not None:
+            compact, error = result
+            return compact, {"alpha_max_error": error, "rgb_exact": True}
+    else:
+        result = compact_banner(suffix, donor, pixels)
+        if result is not None:
+            compact, error = result
+            return compact, {"rgb_max_error": error, "alpha_exact": True}
+    return None
+
+
 def _inventory_report(catalogs, outcomes):
     paths = sorted(set.union(*catalogs.values()))
     atlases = [path for path in paths if path.lower().endswith(".spriteatlas")]
@@ -286,17 +307,11 @@ def build_textures(jp, cn, stage_files, *, original_path=None, report=None, reta
                 except ValueError as exc:
                     if "超过清单为该资源预留的空间" not in str(exc):
                         raise
-                    fallback = fit_mailbox_pixels(suffix, directory / "segment", other / "segment", right, pixels)
-                    if fallback is not None:
-                        compact, error = fallback
-                        quality = {"alpha_max_error": error, "rgb_exact": True}
-                    else:
-                        fallback = compact_banner(suffix, right, pixels)
-                        if fallback is None:
-                            outcome.update(status="skipped", reason="保留日服类型树及完整像素后超出资源段容量，没有适用的图片回退")
-                            continue
-                        compact, error = fallback
-                        quality = {"rgb_max_error": error, "alpha_exact": True}
+                    fallback = _fit_slot_pixels(suffix, directory / "segment", other / "segment", right, pixels)
+                    if fallback is None:
+                        outcome.update(status="skipped", reason="保留日服类型树及完整像素后超出资源段容量，没有适用的图片回退")
+                        continue
+                    compact, quality = fallback
                     left["stream"].write_bytes(compact)
                     try:
                         segment = _repack(directory, jnodes, slot)

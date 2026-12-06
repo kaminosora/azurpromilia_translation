@@ -5,7 +5,8 @@ from pathlib import Path
 
 from unittest.mock import patch
 
-from graphics_fitted_titles import MAILBOX, MAILBOX_PAIR, fit_mailbox_pixels
+from graphics_fitted_titles import (MAILBOX, MAILBOX_PAIR, MAINSTORY, MAINSTORY_PAIR,
+                                   fit_mailbox_pixels, fit_mainstory_pixels)
 from graphics_textures import _verify_sprite_metadata
 from startup import serialized_objects
 
@@ -30,6 +31,48 @@ def native_objects(trailing=bytes(13)):
 
 
 class FittedTitlesTest(unittest.TestCase):
+    def mainstory_sample(self):
+        width, height = 516, 268
+        columns, rows = width // 4, height // 4
+        red = struct.pack("<HHI", 0xf800, 0xf800, 0)
+        transparent_red = bytes(8) + red
+        pixels = bytearray(transparent_red * (columns * rows))
+        centre = (rows // 2 * columns + columns // 2) * 16
+        # A single pixel with alpha 1 must protect its block and all seven rings.
+        pixels[centre:centre+8] = b"\x00\x01\x01" + bytes(5)
+        texture = bytearray(108)
+        struct.pack_into("<6I", texture, 8, width, height, len(pixels), 0, 12, 1)
+        struct.pack_into("<iifiii", texture, 56, 1, 0, 0.0, 1, 1, 1)
+        struct.pack_into("<QI", texture, 96, 0, len(pixels))
+        return {"format":12, "dimensions":(width,height), "texture":bytes(texture)}, bytes(pixels)
+
+    def test_mainstory_only_changes_hidden_rgb_outside_seven_rings(self):
+        parts, pixels = self.mainstory_sample()
+        with patch("graphics_fitted_titles.digest", side_effect=MAINSTORY_PAIR):
+            compact, hidden_pixels = fit_mainstory_pixels(MAINSTORY, Path("jp"), Path("cn"), parts, pixels)
+        width, height = parts["dimensions"]
+        columns, rows = width // 4, height // 4
+        for y in range(rows):
+            for x in range(columns):
+                start = 16 * (y * columns + x)
+                kept = max(abs(y - rows//2), abs(x - columns//2)) <= 7
+                original = pixels[start:start+16]
+                self.assertEqual(compact[start:start+16], original if kept else bytes(16))
+        self.assertEqual(hidden_pixels, width * height - 15 * 15 * 16)
+
+    def test_mainstory_requires_reviewed_layout_and_both_segments(self):
+        parts, pixels = self.mainstory_sample()
+        for offset in (8, 24, 28, 56, 68, 96, 104):
+            changed = bytearray(parts["texture"])
+            changed[offset] ^= 1
+            with self.subTest(offset=offset), patch("graphics_fitted_titles.digest", side_effect=MAINSTORY_PAIR):
+                self.assertIsNone(fit_mainstory_pixels(MAINSTORY, Path("jp"), Path("cn"),
+                                                       dict(parts, texture=bytes(changed)), pixels))
+        with patch("graphics_fitted_titles.digest", side_effect=MAINSTORY_PAIR[::-1]):
+            self.assertIsNone(fit_mainstory_pixels(MAINSTORY, Path("jp"), Path("cn"), parts, pixels))
+        self.assertIsNone(fit_mainstory_pixels("other", Path("jp"), Path("cn"), parts, pixels))
+        self.assertIsNone(fit_mainstory_pixels(MAINSTORY, Path("jp"), Path("cn"), parts, pixels[:-1]))
+
     def test_serialized_metadata_keeps_version_platform_trees_and_object_ids(self):
         original = native_objects()
         base, records = serialized_objects(original)
