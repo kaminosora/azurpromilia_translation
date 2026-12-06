@@ -272,6 +272,9 @@ def resource_rows(report, versions=None, ui_values=None):
         entries.setdefault((kind, key, detail), set()).add({"active": "热更", "builtin": "内置"}.get(layer, layer))
 
     for part in report.get("static_ui", []):
+        for kept in part.get("preserved", []):
+            kind = "静态界面" if kept["kind"] == "static" else "更新提示"
+            add(kind, part["relative_path"], part["skipped"], kept["layer"])
         for edit in part["edits"]:
             for key in edit["stats"].get("untranslated", []):
                 kind = "静态界面" if edit["kind"] == "static" else "更新提示"

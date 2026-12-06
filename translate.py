@@ -25,19 +25,27 @@ TARGET = "resources.assets"
 MASK64 = (1 << 64) - 1
 
 
-def data_dir(folder, region):
+def data_dir(folder, region, *, recoverable_jp=False):
     folder = folder.expanduser().resolve()
     expected = DATA_NAMES[region]
     candidates = (folder, folder / expected, folder / GAME_NAMES[region] / expected)
     for candidate in candidates:
-        if candidate.name.lower() == expected.lower() and (candidate / TARGET).is_file():
-            if region == "CN":
-                raw = (candidate / TARGET).read_bytes()
-                config = find_text_asset(raw, "appConfig")
-                settings = json.loads(raw[config.payload_at:config.payload_at + config.length])
-                if not isinstance(settings, dict) or settings.get("region") != "chs":
-                    raise ValueError(f"资源内标记与国服简中地区不符，请选择国服安装：{candidate}")
-            return candidate.resolve()
+        if candidate.name.lower() != expected.lower() or not candidate.is_dir():
+            continue
+        if not (candidate / TARGET).is_file():
+            if not (recoverable_jp and region == "JP" and (candidate.parent / "manifest.json").is_file()):
+                continue
+            try:
+                manifest_info(candidate)
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                raise ValueError(f"日服 {TARGET} 缺失且启动器清单无法确认安装目录：{candidate}") from exc
+        elif region == "CN":
+            raw = (candidate / TARGET).read_bytes()
+            config = find_text_asset(raw, "appConfig")
+            settings = json.loads(raw[config.payload_at:config.payload_at + config.length])
+            if not isinstance(settings, dict) or settings.get("region") != "chs":
+                raise ValueError(f"资源内标记与国服简中地区不符，请选择国服安装：{candidate}")
+        return candidate.resolve()
     raise ValueError(f"{region} 安装路径中未找到 {expected}/{TARGET}：{folder}")
 
 

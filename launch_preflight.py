@@ -5,7 +5,7 @@ import subprocess
 from native_install import NativeInstallation
 from paths_config import resolve_launcher
 from translate import closed_game, exclusive
-from update_workflow import prepare_locked
+from update_workflow import prepare_locked, print_missing
 
 
 def open_launcher(exe):
@@ -22,24 +22,22 @@ def launch_after_install(exe):
 
 
 def run(jp, state, *, launch, launcher=None):
-    from official_update import inspect_updates, format_report
-    from public_notices import update_notices
-
-    info = inspect_updates(jp)
-    print(format_report(info), flush=True)
-    try:
-        notices = update_notices()
-    except (OSError, ValueError) as exc:
-        print(f"日服官网公告暂时无法核对：{exc}。仍可进行本地更新准备。")
-    else:
-        if notices:
-            print("近七天日服官网发布的维护或更新公告：")
-            for item in notices:
-                print(f"  {item['date']}  {item['title']}  {item['url']}")
-        else:
-            print("日服官网近七天的公告标题未提及维护或版本更新。静默热更仍可能发生。")
     if not launch:
-        print("此检查只读。要让官方客户端在原版资源上检查更新，可使用「还原并启动查更」。")
+        from official_update import inspect_updates, format_report
+        from public_notices import update_notices
+        try:
+            notices = update_notices()
+        except (OSError, ValueError) as exc:
+            print(f"官网公告读取失败：{exc}")
+        else:
+            if notices:
+                print("日服官网近七天的维护或更新公告：")
+                for item in notices:
+                    print(f"  {item['date']}  {item['title']}  {item['url']}")
+            else:
+                print("日服官网近七天未刊登标题匹配的维护或更新公告。部分游戏内热更不刊登公告。")
+        print(format_report(inspect_updates(jp)), flush=True)
+        print("要核对现在的服务器版本，点击「还原并启动查更」，再从官方启动器进入游戏完成资源检查。")
         return
     exe = resolve_launcher(jp, launcher)
     install = NativeInstallation(jp, state)
@@ -49,8 +47,12 @@ def run(jp, state, *, launch, launcher=None):
         repaired = result.get("targeted_recovery", {}).get("files", 0)
         if result["action"] == "version_changed":
             print(f"已按新版清单从本机备份恢复 {repaired} 个文件，已核对没有已知旧补丁残留。")
+            print_missing(result)
         elif result["action"] == "no_backup":
             print("此路径没有本工具的补丁记录。")
+        elif result["action"] == "official_download_pending":
+            print("有日服原件等待官方续传，已保留未完成的下载。请进入官方客户端完成下载。")
+            print_missing(result)
         else:
             print(f"已确认本工具登记的目标为原版，本次从本地还原 {result.get('files', 0)} 个文件。")
         open_launcher(exe)

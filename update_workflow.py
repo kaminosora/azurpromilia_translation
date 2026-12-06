@@ -23,6 +23,15 @@ def mark(install, phase):
     atomic_write(install.state / "update.json", json.dumps(marker).encode())
 
 
+def print_missing(result):
+    missing = result.get("missing", [])
+    if missing:
+        print(f"旧记录中仍有 {len(missing)} 个路径缺件，由官方更新器按当前版本核对是否需要下载：")
+        reasons = {row["path"]: row["reason"] for row in result.get("targeted_recovery", {}).get("skipped", [])}
+        for name in missing:
+            print(f"  {name}" + (f"（{reasons[name]}）" if name in reasons else ""))
+
+
 def ensure_install_allowed(install, finish_update):
     phase = pending_update(install)
     if phase == "preparing":
@@ -63,13 +72,17 @@ def prepare_locked(install, state, *, recover):
     mark(install, "preparing")
     receipt = install.load()
     partials = target_partials(install.jp, receipt["entries"]) if receipt else []
-    # Paused official downloads can be resumed when all destinations already
-    # contain their recorded originals. No patch transaction is committed here.
-    if partials and all(row["status"] == "original" for row in install.inspect_files(receipt, backups=False)):
-        result = {"action": "official", "files": 0, "pending_downloads": partials}
-    else:
+    result = None
+    if partials:
+        rows = install.inspect_files(receipt, backups=False)
+        missing = [row["path"] for row in rows if row["status"] == "missing"]
+        if all(row["status"] in ("original", "missing") for row in rows) and all(
+                target_partials(install.jp, [name]) for name in missing):
+            result = {"action": "official_download_pending" if missing else "official", "files": 0,
+                      "pending_downloads": partials, "missing": missing}
+    if result is None:
         result = restore_recorded(install, state)
-    if recover and result.get("still_patched"):
+    if recover and result.get("action") == "version_changed" and (result.get("still_patched") or result.get("missing")):
         from targeted_recovery import recover as recover_current_files
         recovery = recover_current_files(install)
         result = install.restore()
@@ -105,8 +118,8 @@ def show_status(jp, state):
     if phase in ("installed", "applying", "restoring"):
         from coverage_report import mode_label
         print("安装记录的文本模式：" + mode_label(status.get("mode")))
-    print("版本清单：" + ("符合操作记录" if status["same_version"] else "已变化或不完整，旧备份不能写回"))
-    labels = {"patched": "汉化", "original": "原版", "previous_patch": "上一份汉化", "missing": "已移除",
+    print("版本清单：" + ("符合操作记录" if status["same_version"] else "已变化或不完整，定点还原需核验当前清单"))
+    labels = {"patched": "汉化", "original": "原版", "previous_patch": "上一份汉化", "missing": "缺失",
               "unknown": "不同版本或其他修改"}
     for row in status["files"]:
         print(f"{labels[row['status']]}  {row['path']}")
@@ -117,11 +130,13 @@ def show_status(jp, state):
     if partials:
         print("以下目标仍有未完成下载，请在官方客户端完成热更：\n" + "\n".join(partials))
     elif not status["same_version"]:
-        if any(row["status"] in ("patched", "previous_patch") for row in status["files"]):
-            print("已检测到版本变化和旧补丁残留。请先执行「意外热更后恢复」以核对可用的本机备份。")
+        if any(row["status"] in ("patched", "previous_patch", "missing") for row in status["files"]):
+            print("清单变化后仍有已登记文件缺失或处于旧补丁状态。可执行「意外热更后恢复」，按当前官方清单核验本机备份。")
         else:
             print("未检测到匹配旧补丁摘要的文件。请确认两服更新已完成，再使用「替换并启动游玩」或「更新后仅替换」核对新版原件。")
-    elif any(row["status"] in ("unknown", "missing") for row in status["files"]):
-        print("当前文件与已知记录不同，请先完成官方更新；若仍缺失或损坏，请使用官方资源修复。")
+    elif status["counts"].get("unknown"):
+        print("有文件内容与登记摘要不符。请先在官方客户端完成资源检查。")
+    elif status["counts"].get("missing"):
+        print("当前版本有已登记文件缺失。「还原日服原件」或「还原并启动查更」可用校验通过的本地原版备份补回。")
     elif status["counts"].get("patched") and status["counts"].get("original"):
         print("同一版本出现原版与补丁混合。可先用「仅准备官方更新」将登记文件恢复为同一套原件。")

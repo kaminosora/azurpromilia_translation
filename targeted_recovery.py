@@ -5,9 +5,9 @@ from pathlib import Path
 import zlib
 
 import local_catalog
-from native_install import RESOURCE, copy_atomically, digest, local_path, require
+from native_install import RESOURCE, copy_atomically, digest, local_path, require, target_digest
 from translate import closed_game, crc64xz
-from version_preflight import catalog_hashes, ensure_no_target_downloads
+from version_preflight import catalog_hashes, ensure_no_target_downloads, target_partials
 
 
 PACK_RECORDS = r"""
@@ -91,24 +91,34 @@ def matches_backup(path, item, proof):
 
 def recover(install):
     """Caller holds install.lock. Keep the old receipt for status and crash-safe retries."""
-    result = {"action": "targeted_recovery", "files": 0, "restored": [], "still_patched": [], "skipped": []}
+    result = {"action": "targeted_recovery", "files": 0, "restored": [], "still_patched": [], "missing": [], "skipped": []}
     receipt = install.load()
     if not receipt or install.same_version(receipt):
         return result
     files = install.inspect_files(receipt, backups=False)
-    candidates = {f["path"]: f["sha256"] for f in files if f["status"] in ("patched", "previous_patch")}
+    result["still_patched"] = [f["path"] for f in files if f["status"] in ("patched", "previous_patch")]
+    result["missing"] = [f["path"] for f in files if f["status"] == "missing"]
+    candidates = {f["path"]: f["sha256"] for f in files if f["status"] in ("patched", "previous_patch", "missing")}
     if not candidates:
         return result
-    result["still_patched"] = list(candidates)
-    evidence = snapshot(install.jp)
     errors = {}
-    proofs = current_proofs(install.jp, candidates, evidence, errors=errors)
+    try:
+        evidence = snapshot(install.jp)
+        proofs = current_proofs(install.jp, candidates, evidence, errors=errors)
+    except (ValueError, OSError, KeyError) as exc:
+        if result["still_patched"]:
+            raise
+        # Only absent destinations remain. Let the official client complete its own update.
+        result["skipped"] = [{"path": name, "reason": f"当前官方清单尚未核实：{exc}"} for name in candidates]
+        return result
     approved = {}
     for item in receipt["entries"]:
         name = item["path"]
         if name not in candidates:
             continue
-        if name not in proofs:
+        if candidates[name] is None and target_partials(install.jp, [name]):
+            reason = "此文件有未完成的官方下载"
+        elif name not in proofs:
             reason = errors.get(name, "当前同层官方清单无唯一同名记录")
         elif not matches_backup(install.backup(item), item, proofs[name]):
             reason = "本机备份缺失，或与收据及当前官方大小、校验值不符"
@@ -121,19 +131,21 @@ def recover(install):
         ensure_no_target_downloads(install.jp, approved)
         for name, item in approved.items():
             def guard():
+                require(snapshot(install.jp) == evidence, "定点还原期间官方清单已变化，已停止写入")
+                require(target_digest(install.jp, name) == candidates[name],
+                        f"定点还原期间目标已变化，已保留现有文件：{name}")
                 closed_game()
                 ensure_no_target_downloads(install.jp, [name])
-                require(snapshot(install.jp) == evidence, "定点还原期间官方清单已变化，已停止写入")
-                require(digest(local_path(install.jp, name)) == candidates[name],
-                        f"定点还原期间目标已变化，已保留现有文件：{name}")
-            copy_atomically(install.backup(item), local_path(install.jp, name), item["original_sha256"], guard)
+            copy_atomically(install.backup(item), install.jp / name, item["original_sha256"], guard,
+                            create_only=candidates[name] is None)
             result["restored"].append(name)
         ensure_no_target_downloads(install.jp, approved)
         require(snapshot(install.jp) == evidence, "定点还原结束时官方清单已变化，请重新检查安装状态")
         for name, item in approved.items():
-            require(digest(local_path(install.jp, name)) == item["original_sha256"],
+            require(target_digest(install.jp, name) == item["original_sha256"],
                     f"定点还原结束时文件已再次变化：{name}")
         result["files"] = len(result["restored"])
-        result["still_patched"] = [f["path"] for f in install.inspect_files(receipt, backups=False)
-                                   if f["status"] in ("patched", "previous_patch")]
+        files = install.inspect_files(receipt, backups=False)
+        result["still_patched"] = [f["path"] for f in files if f["status"] in ("patched", "previous_patch")]
+        result["missing"] = [f["path"] for f in files if f["status"] == "missing"]
     return result

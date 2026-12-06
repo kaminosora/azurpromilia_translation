@@ -45,6 +45,7 @@ def fingerprint(regions, mode="cautious"):
             data[TARGET] = local_catalog.digest(root / TARGET)
         inputs[region] = data
     engine = {name: local_catalog.digest(PROJECT / name) for name in MODULES if name != "full_translation.py"}
+    engine["runtime_verified_originals"] = native_install.RUNTIME_VERIFIED_ORIGINALS
     tree = ast.parse((PROJECT / "full_translation.py").read_bytes())
     tree.body = [node for node in tree.body if not (isinstance(node, ast.FunctionDef) and node.name in ("main", "describe"))]
     engine["full_translation.py"] = sha(ast.dump(tree).encode())
@@ -60,10 +61,20 @@ def record_file(path, original, updated, kind, stats):
 def validate_files(stage, jp, entries):
     for item in native_install.checked_entries({"schema": 1, "entries": entries}):
         name = item["path"]
+        if native_install.requires_official_bytes(name, item["original_sha256"]):
+            raise ValueError(f"构建包含必须保留日服原件的资源包：{name}")
         if local_catalog.digest(native_install.local_path(jp, name)) != item["original_sha256"]:
             raise ValueError(f"生成期间日服原文件变化，请完成更新或还原后重试：{name}")
         if local_catalog.digest(native_install.local_path(stage, "files/" + name)) != item["patched_sha256"]:
             raise ValueError(f"生成文件回读不一致：{name}")
+
+
+def runtime_retained_packs(jp):
+    retained = {}
+    for name in native_install.RUNTIME_VERIFIED_ORIGINALS:
+        if native_install.requires_official_bytes(name, native_install.target_digest(jp, name)):
+            retained[name] = f"日服已在运行时因 CRC 校验失败移除过 {Path(name).name}，保留该包的原始内容。"
+    return retained
 
 
 def build_stage(regions, destination, temp, inputs, mode="cautious"):
@@ -131,9 +142,11 @@ def build_stage(regions, destination, temp, inputs, mode="cautious"):
     report["prefab_selection"] = {}
     report["atlas_selection"] = {}
     report["atlas_fit_selection"] = {}
+    retained_packs = runtime_retained_packs(jp)
     producers = (("static_ui", lambda: build_static_ui(jp, cn, files, font_chars=font_chars,
-                                                      table_translations=table_translations)),
-                 ("textures", lambda: build_textures(jp, cn, files, report=report["texture_selection"])),
+                                                      table_translations=table_translations, retained_packs=retained_packs)),
+                 ("textures", lambda: build_textures(jp, cn, files, report=report["texture_selection"],
+                                                    retained_packs=retained_packs)),
                  ("prefabs", lambda: build_prefabs(jp, cn, files, report["prefab_selection"])),
                  ("atlases", lambda: build_atlases(jp, cn, files, report=report["atlas_selection"],
                                                    atlas_paths=report["texture_selection"]["atlas_paths"])),
@@ -242,6 +255,8 @@ def describe(stage):
             ("protected_shop", "商城价格或购买权益差异"), ("regional_service", "渠道/发行差异"),
             ("number_mismatch", "数字差异"), ("format_mismatch", "格式差异"), ("empty_cn", "国服缺译"))))
     for part in report["static_ui"]:
+        if part.get("skipped"):
+            print(f"保留日服界面资源 {part['relative_path']}：{part['skipped']}")
         if "stats" in part:
             s = part["stats"]
             print(f"{part.get('layer', '')} {part.get('kind', '静态文字')}：{s.get('rows', 0):,} 键，"
@@ -260,7 +275,7 @@ def describe(stage):
 
 
 def main(argv=None):
-    from paths_config import mode_report_path
+    from paths_config import NEEDS_JP, mode_report_path
     cli = argparse.ArgumentParser(description="从本地国服或导入的国服资源包生成、安装和还原日服汉化。")
     cli.add_argument("action", choices=["plan", "apply", "restore", "inventory", "status", "details",
                                        "prepare-update", "finish-update", "recover-update", "check-online", "guarded-start", "play",
@@ -325,7 +340,7 @@ def main(argv=None):
         print(f"打开上一次生成的明细：{selected_details}")
         os.startfile(str(selected_details))
         return
-    jp = data_dir(args.jp, "JP")
+    jp = data_dir(args.jp, "JP", recoverable_jp=args.action in NEEDS_JP)
     if args.action in ("check-online", "guarded-start"):
         from launch_preflight import run
         run(jp, args.state, launch=args.action == "guarded-start", launcher=args.launcher)
@@ -338,10 +353,14 @@ def main(argv=None):
         print("更新准备结果：" + json.dumps(result, ensure_ascii=False))
         if result["action"] == "no_backup":
             print("没有本工具登记的补丁。可运行官方更新，整个客户端的完整性请以官方检查为准。")
+        elif result["action"] == "official_download_pending":
+            print("有日服原件等待官方续传，已保留未完成的下载。请进入官方客户端完成下载。")
+            update_workflow.print_missing(result)
         elif result["action"] == "version_changed":
             restored = result.get("targeted_recovery", {}).get("files", 0)
             print(f"已按当前清单定点恢复 {restored} 个文件，剩余已知旧补丁 0 个。")
-            print("如果两服更新已完成，可直接执行「替换并启动游玩」或「更新后仅替换」。如新版缺件，按提示补齐相应资源。")
+            update_workflow.print_missing(result)
+            print("先在官方客户端完成资源检查和所需下载。两服资源就绪后，可执行「替换并启动游玩」或「更新后仅替换」。")
         else:
             print("已核对并恢复本工具登记的日服原件，可运行官方更新。")
         if result["action"] != "version_changed":
@@ -351,6 +370,7 @@ def main(argv=None):
         result = update_workflow.restore(jp, args.state)
         print("还原结果：" + json.dumps(result, ensure_ascii=False))
         if result["action"] == "version_changed":
+            update_workflow.print_missing(result)
             if result.get("still_patched"):
                 raise ValueError("清单已更新，仍有旧补丁。请使用「意外热更后恢复」按新清单核对本机备份。")
             print("清单已更新，当前已无可识别的旧补丁残留。")

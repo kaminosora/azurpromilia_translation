@@ -30,6 +30,22 @@ class DesktopPathsTests(unittest.TestCase):
         patch("translate.find_text_asset", return_value=SimpleNamespace(payload_at=0, length=16)).start()
         self.addCleanup(patch.stopall)
 
+    def test_missing_startup_asset_allows_only_verified_jp_recovery_paths(self):
+        (self.jp / "resources.assets").unlink()
+        settings = {"jp": str(self.jp.parent.parent), "source": "pack"}
+        manifest = {"name": "AZUPRO_JP", "files": [{"path": "/AzurPromiliaJP_Data/resources.assets", "hash": 1, "size": 2}]}
+        path = self.jp.parent / "manifest.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertEqual(paths.validate_settings(settings, "guarded-start")["launcher"], str(self.launcher))
+        for action in ("restore", "recover-update", "prepare-update", "status"):
+            self.assertEqual(paths.validate_settings(settings, action)["jp"], str(self.jp))
+        with self.assertRaisesRegex(ValueError, "未找到"):
+            paths.validate_settings(settings, "apply")
+        for bad in (dict(manifest, name="some_other_game"), dict(manifest, files=[])):
+            path.write_text(json.dumps(bad), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "无法确认安装目录"):
+                paths.validate_settings(settings, "restore")
+
     def test_detection_keeps_custom_launcher_and_resolves_parent_folders(self):
         custom = self.root / "独立启动器目录" / self.launcher.name
         custom.parent.mkdir()

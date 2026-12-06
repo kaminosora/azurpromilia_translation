@@ -12,6 +12,10 @@ def result(time, server, client):
             f"server:[{server}] client:[{client}]\n")
 
 
+def target(time, version):
+    return f"[{time}][1][Important]-[Login]-[FsmRequestVersionClient] 进入 FsmInitializePackage, assetVersion:{version}\n"
+
+
 class OfficialUpdateTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -59,6 +63,39 @@ class OfficialUpdateTest(unittest.TestCase):
         self.assertEqual(info["last_official_check"]["server"], [10, 20, 20, 20, 20])
         later.write_text("Starting")
         self.assertEqual(official_update.inspect_updates(self.jp)["reason"], "newer_unconfirmed_session")
+
+    def test_initialization_target_after_equal_versions_exposes_interrupted_hotfix(self):
+        self.log.write_text(result("22:01:00.692", self.old, self.old)
+                            + target("22:01:00.704", self.new), encoding="utf-8")
+        self.versions["default_package"] = 24
+        info = official_update.inspect_updates(self.jp)
+        self.assertEqual(info["status"], "update_detected")
+        self.assertEqual(info["pending_packages"], list(official_update.HOT_PACKAGES[1:]))
+        self.assertEqual(info["last_official_check"]["source"], "initialization")
+        self.assertIsNone(info["last_installed_change"])
+
+    def test_completed_hotfix_remains_visible_after_newer_equal_session(self):
+        self.log.write_text(result("22:01:00", self.old, self.old) + target("22:01:01", self.new)
+                            + result("22:04:25", self.new, self.new), encoding="utf-8")
+        later = self.logs / "MJLog_2026_1202_2300_30.log"
+        later.write_text(result("23:10:00", self.new, self.new))
+        self.versions.update(dict.fromkeys(official_update.HOT_PACKAGES, 24))
+        info = official_update.inspect_updates(self.jp)
+        self.assertEqual(info["last_installed_change"], {"from": 20, "to": 24,
+                         "observed_at_local": "2026-11-30 22:04:25"})
+        self.assertEqual(info["status"], "unknown")
+        self.assertIn("20 → 24", official_update.format_report(info))
+        self.assertIn("本次启动是否还有热更：未知", official_update.format_report(info))
+
+    def test_unrecognized_new_target_and_different_build_are_inconclusive(self):
+        self.log.write_text(result("22:01:00", self.old, self.old) + target("22:02:00", "unsupported"),
+                            encoding="utf-8")
+        self.assertEqual(official_update.inspect_updates(self.jp)["reason"], "unknown_log_format")
+        self.log.write_text(result("22:01:00", self.old, self.old) + target("22:02:00", "11.27.27.27.27"),
+                            encoding="utf-8")
+        info = official_update.inspect_updates(self.jp)
+        self.assertEqual(info["reason"], "unmapped_release")
+        self.assertIsNone(info["last_installed_change"])
 
     def test_unknown_latest_message_does_not_reuse_previous_or_echo_log(self):
         self.log.write_text(result("22:01:00", self.new, self.old)

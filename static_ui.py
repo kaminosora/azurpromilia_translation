@@ -282,7 +282,8 @@ def _repack(directory, nodes, budget):
     return result
 
 
-def build_static_ui(jp: Path, cn: Path, stage_files: Path, *, original_path=None, font_chars=None, table_translations=None):
+def build_static_ui(jp: Path, cn: Path, stage_files: Path, *, original_path=None, font_chars=None, table_translations=None,
+                    retained_packs=None):
     """Write verified full packs below stage_files and return per-pack receipts."""
     jp, cn, stage = Path(jp).resolve(), Path(cn).resolve(), Path(stage_files).resolve()
     src_path = original_path or (lambda p: p)
@@ -304,6 +305,11 @@ def build_static_ui(jp: Path, cn: Path, stage_files: Path, *, original_path=None
             for kind, target in targets.items():
                 path = Path(target["path"]).resolve()
                 relative = path.relative_to(jp).as_posix()
+                if retained_packs and relative in retained_packs:
+                    part = output.setdefault(relative, {"relative_path": relative, "edits": [],
+                                                       "skipped": retained_packs[relative], "preserved": []})
+                    part["preserved"].append({"layer": layer, "kind": kind})
+                    continue
                 baseline = src_path(path)
                 existing = output.get(relative)
                 offset, slot = target["offset"], target["slot"]

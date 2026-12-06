@@ -58,14 +58,14 @@ def _launcher_at(location):
 def resolve_launcher(jp, launcher=None):
     if launcher:
         return _launcher_at(launcher)
-    installation = data_dir(_absolute(jp), "JP").parent
+    installation = data_dir(_absolute(jp), "JP", recoverable_jp=True).parent
     return _launcher_at(installation.parent / LAUNCHER)
 
 
-def _resolve(key, location):
+def _resolve(key, location, *, recoverable_jp=True):
     if key == "launcher":
         return _launcher_at(location)
-    return data_dir(_absolute(location), key.upper())
+    return data_dir(_absolute(location), key.upper(), recoverable_jp=recoverable_jp)
 
 
 def _registry_locations():
@@ -217,5 +217,5 @@ def validate_settings(settings, action):
         result[key] = values[key]
         if not result[key]:
             raise ValueError(f"请先在路径设置中选择{LABELS[key]}安装目录。")
-        result[key] = str(_resolve(key, result[key]))
+        result[key] = str(_resolve(key, result[key], recoverable_jp=action in NEEDS_JP))
     return result

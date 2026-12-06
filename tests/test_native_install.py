@@ -184,10 +184,10 @@ class NativeTransactionTests(unittest.TestCase):
     def interrupt(self, error):
         original = native.copy_atomically
 
-        def fail_once(source, dest, expected, guard=None):
+        def fail_once(source, dest, expected, guard=None, **options):
             if dest == self.jp / self.names[1] and dest.read_bytes() == self.originals[self.names[1]]:
                 raise error
-            return original(source, dest, expected, guard)
+            return original(source, dest, expected, guard, **options)
 
         with patch.object(native, "copy_atomically", side_effect=fail_once):
             with self.assertRaises(type(error) if isinstance(error, KeyboardInterrupt) else ValueError):
@@ -274,10 +274,10 @@ class NativeTransactionTests(unittest.TestCase):
     def test_interrupted_restore_can_only_finish_restoring(self):
         self.install()
         copy = native.copy_atomically
-        def interrupt(source, dest, expected, guard=None):
+        def interrupt(source, dest, expected, guard=None, **options):
             if dest == self.jp / self.names[1]:
                 raise KeyboardInterrupt
-            return copy(source, dest, expected, guard)
+            return copy(source, dest, expected, guard, **options)
         with patch.object(native, "copy_atomically", side_effect=interrupt):
             with self.assertRaises(KeyboardInterrupt):
                 self.restore()
@@ -289,8 +289,8 @@ class NativeTransactionTests(unittest.TestCase):
 
     def test_commit_rechecks_earlier_targets(self):
         copy = native.copy_atomically
-        def overwrite_first(source, dest, expected, guard=None):
-            copy(source, dest, expected, guard)
+        def overwrite_first(source, dest, expected, guard=None, **options):
+            copy(source, dest, expected, guard, **options)
             if dest == self.jp / self.names[-1] and expected == sha(self.contents[self.names[-1]]):
                 (self.jp / self.names[0]).write_bytes(self.originals[self.names[0]])
         with patch.object(native, "copy_atomically", side_effect=overwrite_first):
@@ -313,6 +313,164 @@ class NativeTransactionTests(unittest.TestCase):
             self.restore()
         self.check(self.contents)
         self.assertEqual(old.inspect()["phase"], "installed")
+
+    def test_prepare_update_restores_missing_registered_file_from_verified_backup(self):
+        import update_workflow
+        self.install()
+        name = self.names[1]
+        (self.jp / name).unlink()
+        (self.jp / name).parent.rmdir()
+        with patch.object(update_workflow, "closed_game"):
+            result = update_workflow.prepare_update(self.jp, self.state, recover=True)
+        self.assertEqual(result, {"action": "restored", "files": 3})
+        self.check(self.originals)
+        self.assertEqual(self.restore()["action"], "official")
+
+    def test_old_plan_touching_runtime_verified_baseline_is_rejected_before_any_write(self):
+        path = ".res/default_package/BundleFiles/qdfevq5hs3qgubrgdwoyua.r"
+        original = "f4f0fc7598c91ee19dcb78db6553374afb9776969182bf3a4369c529e69a8061"
+        old_patch = "b9059301c0065ff432a9ddcc60752df2ea7d01a5895ee32bd8d949242696ea3c"
+        self.assertTrue(native.requires_official_bytes(path.upper().replace("/", "\\"), original))
+        self.assertFalse(native.requires_official_bytes(path, old_patch))
+        self.assertFalse(native.requires_official_bytes(path.replace(".res/", "StreamingAssets/.res/"), original))
+        self.install()
+        receipt = self.installation().receipt.read_bytes()
+        plan = json.loads(self.planfile.read_bytes())
+        plan["entries"].append({"path": path, "original_sha256": original, "patched_sha256": old_patch})
+        self.planfile.write_text(json.dumps(plan))
+        with patch.object(native, "identity", side_effect=AssertionError("must reject before staging")), \
+             self.assertRaisesRegex(ValueError, "旧补丁.*运行时校验"):
+            self.install()
+        self.assertEqual(self.installation().receipt.read_bytes(), receipt)
+        self.check(self.contents)
+
+    def test_new_stage_returns_retired_missing_target_to_its_verified_original(self):
+        self.install()
+        retired = self.names[-1]
+        self.prepare(2, self.names[:2])
+        (self.jp / retired).unlink()
+        result = self.install()
+        self.assertEqual(result["action"], "applied")
+        self.assertEqual((self.jp / retired).read_bytes(), self.originals[retired])
+        entry = next(e for e in self.installation().load()["entries"] if e["path"] == retired)
+        self.assertEqual(entry["patched_sha256"], entry["original_sha256"])
+        self.restore()
+        self.check(self.originals)
+
+    def test_protected_original_is_rechecked_after_a_completed_restore(self):
+        self.install()
+        self.restore()
+        retired = self.names[-1]
+        (self.jp / retired).unlink()
+        self.prepare(2, self.names[:2])
+        with patch.dict(native.RUNTIME_VERIFIED_ORIGINALS, {retired: sha(self.originals[retired])}):
+            self.assertEqual(self.install()["action"], "applied")
+        self.assertEqual((self.jp / retired).read_bytes(), self.originals[retired])
+
+    def test_restore_missing_startup_asset_via_launcher_manifest_identity(self):
+        from translate import crc64xz
+        name = self.names[0]
+        data = self.originals[name]
+        (self.jp.parent / "manifest.json").write_text(json.dumps({"name": "AZUPRO_JP", "files": [
+            {"path": "/AzurPromiliaJP_Data/" + name, "size": len(data), "hash": str(crc64xz(data))}]}))
+        self.install()
+        (self.jp / name).unlink()
+        self.assertEqual(self.restore()["files"], 3)
+        self.check(self.originals)
+
+    def test_missing_with_bad_backup_or_partial_stops_before_first_restore(self):
+        self.install()
+        name = self.names[1]
+        (self.jp / name).unlink()
+        partial = self.jp / ".res/raw_base_package/TempFiles/abc.part"
+        partial.parent.mkdir()
+        partial.touch()
+        with self.assertRaisesRegex(ValueError, "未完成的热更下载"):
+            self.restore()
+        partial.unlink()
+        install = self.installation()
+        install.backup(install.load()["entries"][1]).write_bytes(b"damaged")
+        with self.assertRaisesRegex(ValueError, "备份缺失或校验失败"):
+            self.restore()
+        self.assertEqual((self.jp / self.names[0]).read_bytes(), self.contents[self.names[0]])
+        self.assertFalse((self.jp / name).exists())
+
+    def test_missing_file_that_appears_after_last_guard_is_not_replaced(self):
+        self.install()
+        name = self.names[1]
+        target = self.jp / name
+        target.unlink()
+        copy = native.copy_atomically
+        def race(src, dest, expected, guard, **options):
+            def publisher():
+                guard()
+                if dest == target:
+                    target.write_bytes(b"new official")
+            copy(src, dest, expected, publisher, **options)
+        with patch.object(native, "copy_atomically", side_effect=race), self.assertRaisesRegex(ValueError, "目标已出现"):
+            self.restore()
+        self.assertEqual(target.read_bytes(), b"new official")
+        self.assertEqual(self.installation().load()["phase"], "restoring")
+        target.unlink()
+        self.assertEqual(self.restore()["files"], 2)
+        self.check(self.originals)
+
+    def test_paused_download_can_resume_for_its_own_missing_target_only(self):
+        import update_workflow
+        self.install()
+        self.restore()
+        name = self.names[1]
+        (self.jp / name).unlink()
+        other = self.jp / ".res/default_package/TempFiles/def.r.part"
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b"other download")
+        view = self.installation()
+        with patch.object(update_workflow, "closed_game"):
+            with self.assertRaisesRegex(ValueError, "官方启动器续传"):
+                update_workflow.prepare_update(self.jp, self.state, recover=True)
+            self.assertEqual(update_workflow.pending_update(view), "preparing")
+            own = self.jp / ".res/raw_base_package/TempFiles/abc.part"
+            own.parent.mkdir()
+            own.write_bytes(b"official partial")
+            with patch("targeted_recovery.recover", side_effect=AssertionError("official download must resume")):
+                result = update_workflow.prepare_update(self.jp, self.state, recover=True)
+        self.assertEqual(result["action"], "official_download_pending")
+        self.assertEqual(result["files"], 0)
+        self.assertEqual(result["missing"], [name])
+        self.assertEqual(set(result["pending_downloads"]), {p.relative_to(self.jp).as_posix() for p in (own, other)})
+        self.assertFalse((self.jp / name).exists())
+        self.assertEqual(own.read_bytes(), b"official partial")
+        self.assertEqual(update_workflow.pending_update(view), "ready")
+
+    def test_paused_download_cannot_hand_off_other_patched_files_as_restored(self):
+        import update_workflow
+        self.install()
+        name = self.names[1]
+        (self.jp / name).unlink()
+        part = self.jp / ".res/raw_base_package/TempFiles/abc.part"
+        part.parent.mkdir()
+        part.write_bytes(b"official partial")
+        with patch.object(update_workflow, "closed_game"), self.assertRaisesRegex(ValueError, "官方启动器续传"):
+            update_workflow.prepare_update(self.jp, self.state, recover=True)
+        self.assertEqual(update_workflow.pending_update(self.installation()), "preparing")
+        self.assertEqual(self.installation().load()["phase"], "installed")
+        self.assertEqual(part.read_bytes(), b"official partial")
+        self.assertEqual((self.jp / self.names[0]).read_bytes(), self.contents[self.names[0]])
+
+    def test_download_starting_during_version_check_prevents_current_write(self):
+        self.install()
+        view = self.installation()
+        receipt = view.load()
+        sources = {item["path"]: view.backup(item) for item in receipt["entries"]}
+        (self.jp / self.names[0]).write_bytes(self.originals[self.names[0]])
+        part = self.jp / ".res/raw_base_package/TempFiles/abc.part"
+        part.parent.mkdir()
+        def start_download(unused_receipt):
+            part.write_bytes(b"official partial")
+            return True
+        with patch.object(view, "same_version", side_effect=start_download), self.assertRaisesRegex(ValueError, "未完成的热更下载"):
+            view.commit_files(receipt, sources, "original_sha256")
+        self.assertEqual((self.jp / self.names[1]).read_bytes(), self.contents[self.names[1]])
 
     def test_mismatched_catalog_or_new_partial_catalog_invalidates_stage(self):
         self.manifest.with_suffix(".bytes").write_bytes(b"partially replaced catalog")

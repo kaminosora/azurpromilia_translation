@@ -164,4 +164,6 @@ def target_partials(data_dir, entries):
 def ensure_no_target_downloads(data_dir, entries):
     conflicts = target_partials(data_dir, entries)
     if conflicts:
-        raise ValueError("待写入的资源包有未完成的热更下载，请在官方客户端完成更新：" + "、".join(conflicts))
+        raise ValueError("待写入的资源包有未完成的热更下载，已暂停本工具的文件操作。请从日服官方启动器续传，"
+                         "如需在游戏内下载，完成更新后退出游戏及托盘启动器，再执行「意外热更后恢复」。"
+                         "请保留下载分片和本地还原备份：" + "、".join(conflicts))

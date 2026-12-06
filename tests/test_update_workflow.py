@@ -68,7 +68,7 @@ class UpdateWorkflowTests(unittest.TestCase):
         path.parent.mkdir()
         path.touch()
         with patch('official_update.inspect_updates', return_value={}), patch('official_update.format_report', return_value='未知'), \
-             patch('public_notices.update_notices', side_effect=OSError('连接超时')), \
+             patch('public_notices.update_notices', side_effect=OSError('连接超时')) as notices, \
              patch('launch_preflight.subprocess.Popen') as launch, redirect_stdout(io.StringIO()):
             launch_preflight.run(self.jp, self.state, launch=False)
             self.assertIsNone(workflow.pending_update(self.install))
@@ -78,8 +78,20 @@ class UpdateWorkflowTests(unittest.TestCase):
             launch.assert_not_called()
             launch_preflight.run(self.jp, self.state, launch=True)
             launch.assert_called_once()
+            notices.assert_called_once_with()
             command, = launch.call_args.args
             self.assertEqual([Path(p) for p in command], [path])
             self.assertEqual(launch.call_args.kwargs, dict(cwd=path.parent, stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True))
         self.assertEqual(workflow.pending_update(self.install), 'ready')
+
+    def test_empty_news_preserves_independent_game_result(self):
+        report = "上次官方检查已发现待更新资源"
+        with patch("public_notices.update_notices", return_value=[]), \
+             patch("official_update.inspect_updates", return_value={}), \
+             patch("official_update.format_report", return_value=report), redirect_stdout(io.StringIO()) as output:
+            launch_preflight.run(self.jp, self.state, launch=False)
+        text = output.getvalue()
+        self.assertLess(text.index("部分游戏内热更不刊登公告"), text.index(report))
+        self.assertIn("进入游戏完成资源检查", text)
+        self.assertIsNone(workflow.pending_update(self.install))

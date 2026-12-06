@@ -79,7 +79,7 @@ class TargetedRecoveryTests(unittest.TestCase):
 
     def test_only_current_authority_and_matching_backups_restore(self):
         result = recovery.recover(self.install)
-        self.assertEqual(result["restored"], self.names[:2])
+        self.assertEqual(result["restored"], self.names[:2] + self.names[-1:])
         self.assertEqual(result["still_patched"], self.names[2:4])
         self.assertEqual([s["path"] for s in result["skipped"]], self.names[2:4])
         for name in self.names[:2]:
@@ -87,7 +87,7 @@ class TargetedRecoveryTests(unittest.TestCase):
         for name in self.names[2:4]:
             self.assertEqual((self.jp / name).read_bytes(), self.patched[name])
         self.assertEqual((self.jp / self.names[-2]).read_bytes(), b"new official")
-        self.assertFalse((self.jp / self.names[-1]).exists())
+        self.assertEqual((self.jp / self.names[-1]).read_bytes(), self.original[self.names[-1]])
         self.assertEqual(self.install.receipt.read_bytes(), self.receipt)
         self.assertEqual(recovery.recover(self.install)["files"], 0)
 
@@ -98,6 +98,8 @@ class TargetedRecoveryTests(unittest.TestCase):
         result = recovery.recover(self.install)
         self.assertEqual(result["restored"], self.names[:1])
         self.assertEqual(result["still_patched"], self.names[1:4])
+        self.assertEqual(result["missing"], self.names[-1:])
+        self.assertFalse((self.jp / self.names[-1]).exists())
         self.records.assert_not_called()
 
     def test_missing_reader_or_bad_backup_skips_independent_files(self):
@@ -110,9 +112,9 @@ class TargetedRecoveryTests(unittest.TestCase):
 
     def test_recovery_rechecks_official_evidence_before_atomic_commit(self):
         copy = recovery.copy_atomically
-        def change_launcher(source, dest, expected, guard):
+        def change_launcher(source, dest, expected, guard, **options):
             self.launcher.write_text(json.dumps({"name": "AZUPRO_JP", "files": []}))
-            copy(source, dest, expected, guard)
+            copy(source, dest, expected, guard, **options)
         with patch.object(recovery, "copy_atomically", side_effect=change_launcher):
             with self.assertRaisesRegex(ValueError, "清单已变化"):
                 recovery.recover(self.install)
@@ -121,13 +123,52 @@ class TargetedRecoveryTests(unittest.TestCase):
 
     def test_interrupted_recovery_only_retries_still_patched_paths(self):
         copy = recovery.copy_atomically
-        def interrupt(source, dest, expected, guard):
+        def interrupt(source, dest, expected, guard, **options):
             if dest == self.jp / self.names[1]:
                 raise KeyboardInterrupt
-            copy(source, dest, expected, guard)
+            copy(source, dest, expected, guard, **options)
         with patch.object(recovery, "copy_atomically", side_effect=interrupt):
             with self.assertRaises(KeyboardInterrupt):
                 recovery.recover(self.install)
         result = recovery.recover(self.install)
-        self.assertEqual(result["restored"], self.names[1:2])
+        self.assertEqual(result["restored"], self.names[1:2] + self.names[-1:])
         self.assertEqual(result["still_patched"], self.names[2:4])
+
+    def test_download_started_during_current_manifest_recheck_prevents_write(self):
+        (self.jp / self.names[0]).write_bytes(self.original[self.names[0]])
+        part = self.jp / ".res/raw_base_package/TempFiles/kept.part"
+        part.parent.mkdir()
+        snapshot = recovery.snapshot
+        def check_while_downloading(jp):
+            evidence = snapshot(jp)
+            if check.call_count == 2:
+                part.write_bytes(b"official partial")
+            return evidence
+        with patch.object(recovery, "snapshot", side_effect=check_while_downloading) as check, \
+                self.assertRaisesRegex(ValueError, "未完成的热更下载"):
+            recovery.recover(self.install)
+        self.assertEqual((self.jp / self.names[1]).read_bytes(), self.patched[self.names[1]])
+        self.assertEqual(part.read_bytes(), b"official partial")
+
+    def test_only_missing_files_reach_official_handoff_with_unverified_paths_reported(self):
+        import update_workflow
+        for name in self.names[:2]:
+            (self.jp / name).write_bytes(self.original[name])
+        for name in self.names[2:4]:
+            (self.jp / name).unlink()
+        with patch.object(update_workflow, "closed_game"):
+            result = update_workflow.prepare_locked(self.install, self.install.state, recover=True)
+        self.assertEqual(result["missing"], self.names[2:4])
+        self.assertFalse(result["still_patched"])
+        self.assertEqual(result["targeted_recovery"]["restored"], self.names[-1:])
+        self.assertEqual(update_workflow.pending_update(self.install), "ready")
+
+    def test_missing_target_with_paused_download_is_left_to_the_official_updater(self):
+        name = self.names[-1]
+        pending = self.jp / ".res/raw_base_package/TempFiles/missing.part"
+        pending.parent.mkdir()
+        pending.touch()
+        result = recovery.recover(self.install)
+        self.assertEqual(result["missing"], [name])
+        self.assertIn({"path": name, "reason": "此文件有未完成的官方下载"}, result["skipped"])
+        self.assertFalse((self.jp / name).exists())

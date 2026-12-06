@@ -22,6 +22,19 @@ MANIFEST = re.compile(rf"(?:StreamingAssets/\.res/{PKG}|\.res/{PKG}/ManifestFile
 SHA256 = re.compile(r"[0-9a-f]{64}")
 CLIENT_METADATA = {"../manifest.json", "../UnityPlayer.dll"}
 
+# The JP client deletes this pack on use when its content differs from this
+# official baseline. Keep the rule scoped to the observed region, layer and bytes.
+RUNTIME_VERIFIED_ORIGINALS = {
+    ".res/default_package/BundleFiles/qdfevq5hs3qgubrgdwoyua.r":
+        "f4f0fc7598c91ee19dcb78db6553374afb9776969182bf3a4369c529e69a8061",
+}
+
+
+def requires_official_bytes(path, original_sha256):
+    normalized = str(path).replace("\\", "/").casefold()
+    return any(name.casefold() == normalized and baseline == original_sha256
+               for name, baseline in RUNTIME_VERIFIED_ORIGINALS.items())
+
 
 class CatalogChanged(ValueError):
     """The local revision marker and its published catalog no longer agree."""
@@ -55,6 +68,13 @@ def local_path(root, name):
         require(not stat.S_ISLNK(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 1024,
                 f"目录或文件包含链接：{path}")
     return path
+
+
+def target_digest(root, name):
+    try:
+        return digest(local_path(root, name))
+    except FileNotFoundError:
+        return None
 
 
 def checked_entries(plan):
@@ -172,7 +192,7 @@ def check_plan_version(actual, declared):
     check_latest(actual["revisions"], declared)
 
 
-def copy_atomically(source, destination, expected, guard=None):
+def copy_atomically(source, destination, expected, guard=None, *, create_only=False):
     destination.parent.mkdir(parents=True, exist_ok=True)
     handle, tempname = tempfile.mkstemp(prefix=".azp-native-", suffix=".tmp", dir=destination.parent)
     temp = Path(tempname)
@@ -185,7 +205,17 @@ def copy_atomically(source, destination, expected, guard=None):
         require(digest(temp) == expected, f"复制期间内容变化或写入失败：{source}")
         if guard:
             guard()
-        os.replace(temp, destination)
+        if create_only:
+            # Preserve an official download that appears even after the final guard.
+            try:
+                if os.name == "nt":
+                    os.rename(temp, destination)  # Windows rename refuses an existing destination.
+                else:
+                    os.link(temp, destination)
+            except FileExistsError as exc:
+                raise ValueError(f"补回前目标已出现，请重新检查安装状态：{destination}") from exc
+        else:
+            os.replace(temp, destination)
         require(digest(destination) == expected, f"替换后回读失败：{destination}")
     finally:
         temp.unlink(missing_ok=True)
@@ -193,7 +223,7 @@ def copy_atomically(source, destination, expected, guard=None):
 
 class NativeInstallation:
     def __init__(self, jp, state):
-        self.jp = data_dir(Path(jp), "JP")
+        self.jp = data_dir(Path(jp), "JP", recoverable_jp=True)
         self.location = os.path.normcase(str(self.jp))
         location_id = hashlib.sha256(self.location.encode()).hexdigest()[:24]
         self.state = Path(state).resolve() / location_id / "native"
@@ -239,10 +269,7 @@ class NativeInstallation:
         files = []
         for item in receipt["entries"]:
             name = item["path"]
-            try:
-                current = digest(local_path(self.jp, name))
-            except FileNotFoundError:
-                current = None
+            current = target_digest(self.jp, name)
             if current is None:
                 status = "missing"
             elif current == item["original_sha256"]:
@@ -281,30 +308,33 @@ class NativeInstallation:
         require(not residual, "旧版本仍有补丁文件，请先运行「意外热更后恢复」核对本机备份，再生成或安装新版。"
                 "已保留旧操作记录，受影响路径：" + "、".join(residual))
 
-    def commit_files(self, receipt, sources, field):
+    def commit_files(self, receipt, sources, field, *, missing=()):
         for item in receipt["entries"]:
             name = item["path"]
-            target = local_path(self.jp, name)
-            before = digest(target)
+            before = target_digest(self.jp, name)
             allowed = {item["original_sha256"], item["patched_sha256"], receipt["previous"].get(name)}
-            require(before in allowed, f"资源已被更新或被其他工具修改：{name}")
+            if name in missing:
+                require(item[field] == item["original_sha256"], f"缺失文件只能从已核验的日服原件补回：{name}")
+                require(before is None or before == item[field], f"待补回的文件已出现，请重新检查：{name}")
+            else:
+                require(before is not None and before in allowed, f"资源已被移除、更新或被其他工具修改：{name}")
             if before == item[field]:
                 continue
 
             def verify():
+                require(self.same_version(receipt), "提交期间版本清单发生变化，操作已停止")
+                require(target_digest(self.jp, name) == before, f"提交期间目标发生变化：{name}")
                 closed_game()
                 ensure_no_target_downloads(self.jp, [name])
-                require(self.same_version(receipt), "提交期间版本清单发生变化，操作已停止")
-                require(digest(local_path(self.jp, name)) == before, f"提交期间目标发生变化：{name}")
 
-            copy_atomically(sources[name], target, item[field], verify)
+            copy_atomically(sources[name], self.jp / name, item[field], verify, create_only=before is None)
         self.verify_result(receipt, field)
 
     def verify_result(self, receipt, field):
         ensure_no_target_downloads(self.jp, receipt["entries"])
         for item in receipt["entries"]:
             name = item["path"]
-            require(digest(local_path(self.jp, name)) == item[field],
+            require(target_digest(self.jp, name) == item[field],
                     f"整批提交后复核发现文件又被更改：{name}")
         require(self.same_version(receipt), "操作期间游戏已更新，请检查客户端状态")
         ensure_no_target_downloads(self.jp, receipt["entries"])
@@ -323,12 +353,16 @@ class NativeInstallation:
                     "message": "资源清单已变更。若仍有旧补丁，可使用「意外热更后恢复」按新版清单核对本机备份。"}
         sources = {}
         pending = []
+        missing = set()
         for item in r["entries"]:
             name = item["path"]
-            current = digest(local_path(self.jp, name))
+            current = target_digest(self.jp, name)
             sources[name] = self.backup(item)
-            require(current in (item["patched_sha256"], item["original_sha256"], r["previous"].get(name)),
-                    f"当前文件与本工具记录不同，未还原任何资源：{name}")
+            if current is None:
+                missing.add(name)
+            else:
+                require(current in (item["patched_sha256"], item["original_sha256"], r["previous"].get(name)),
+                        f"当前文件与本工具记录不同，未还原任何资源：{name}")
             if current != item["original_sha256"]:
                 pending.append(name)
                 require(sources[name].is_file() and digest(sources[name]) == item["original_sha256"],
@@ -338,7 +372,7 @@ class NativeInstallation:
             ensure_no_target_downloads(self.jp, r["entries"])
             r["phase"] = "restoring"
             self.journal(r)
-            self.commit_files(r, sources, "original_sha256")
+            self.commit_files(r, sources, "original_sha256", missing=missing)
         else:
             self.verify_result(r, "original_sha256")
         r.update(phase="restored", previous={})
@@ -350,6 +384,11 @@ class NativeInstallation:
         require(not stage.is_relative_to(self.jp.parent), "补丁暂存目录须位于游戏目录之外")
         plan = json.loads(local_path(stage, "plan.json").read_bytes())
         entries = checked_entries(plan)
+        for item in entries:
+            if (item["patched_sha256"] != item["original_sha256"]
+                    and requires_official_bytes(item["path"], item["original_sha256"])):
+                raise ValueError(f"此旧补丁会改写日服运行时校验的资源 {item['path']}。"
+                                 "请先还原日服原件，再用当前工具重新生成补丁。")
         require(plan.get("source_regions") == ["CN", "JP"],
                 "此补丁未登记国服和日服双端来源，请使用当前工具重新生成，再执行替换。")
         mode = checked_mode(plan.get("mode"))
@@ -366,7 +405,12 @@ class NativeInstallation:
         previous_version = old is not None and not self.same_version(old)
         if previous_version:
             self.check_old_version(old, planned_originals)
-        elif old and old["phase"] != "restored":
+        elif old and old["phase"] == "restored":
+            # An official check can remove a formerly patched target after our
+            # last restore. Carry the protected baseline into the new receipt.
+            old_entries = {item["path"]: item for item in old["entries"] if item["path"] not in planned_originals
+                           and requires_official_bytes(item["path"], item["original_sha256"])}
+        elif old:
             require(old["phase"] != "restoring", "上次还原尚未完成，请先重新执行「还原日服原件」，再安装补丁")
             old_entries = {item["path"]: item for item in old["entries"]}
             if old["phase"] == "applying":
@@ -394,9 +438,17 @@ class NativeInstallation:
             version = identity(self.jp, entries, declared)
             check_plan_version(version, declared)
         current = {}
+        missing = set()
         for item in entries:
             name = item["path"]
-            current[name] = digest(local_path(self.jp, name))
+            current[name] = target_digest(self.jp, name)
+            if current[name] is None:
+                require(name not in new_names, f"应用补丁需要的日服文件缺失，请先还原原件或完成官方下载：{name}")
+                # A retired target comes only from this installation's same-version
+                # receipt, and its source below is the verified original backup.
+                missing.add(name)
+                previous.pop(name, None)
+                continue
             prior = old_entries.get(name)
             if current[name] != item["original_sha256"]:
                 require(prior and prior["original_sha256"] == item["original_sha256"] and
@@ -426,7 +478,7 @@ class NativeInstallation:
             self.archive(old)
         self.journal(r)
         try:
-            self.commit_files(r, sources, "patched_sha256")
+            self.commit_files(r, sources, "patched_sha256", missing=missing)
         except (ValueError, OSError) as exc:
             try:
                 restored = self.restore()

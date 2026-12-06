@@ -41,6 +41,11 @@ def summary(report, plan):
     lines += ["", "[打开可筛选的未对齐明细](未对齐明细.html)，或下载含非空保留行和 64 位行号的 [逐行清单](retained-active.jsonl)。", "",
               "## 界面、图片与字体", ""]
     for part in report["static_ui"]:
+        if part.get("skipped"):
+            for kept in part["preserved"]:
+                layer_label = "热更" if kept["layer"] == "active" else "内置"
+                kind_label = "静态界面文字" if kept["kind"] == "static" else "启动提示"
+                lines.append(f"- {layer_label}{kind_label}保留日服原文。{part['skipped']}")
         for edit in part["edits"]:
             stat = edit["stats"]
             label = "内置" if edit["layer"] == "builtin" else "热更"

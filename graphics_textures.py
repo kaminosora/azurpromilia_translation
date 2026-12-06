@@ -175,7 +175,7 @@ def _inventory_report(catalogs, outcomes):
             "by_layer_counts": by_layer_counts, "images": rows, "atlas_paths": [JP_ROOT + path for path in atlases]}
 
 
-def build_textures(jp, cn, stage_files, *, original_path=None, report=None):
+def build_textures(jp, cn, stage_files, *, original_path=None, report=None, retained_packs=None):
     """Stage standalone title/rating artwork and return one receipt per pack."""
     jp, cn, stage = (Path(p).resolve() for p in (jp, cn, stage_files))
     identity = lambda p: p
@@ -189,6 +189,7 @@ def build_textures(jp, cn, stage_files, *, original_path=None, report=None):
     outcomes = {}
     pending = []
     incomplete_components = set()
+    retained_components = {}
     jp_digest, cn_digest = segment_reader(resolver), segment_reader(identity)
     with tempfile.TemporaryDirectory(prefix="azp-images-") as tmp:
         root = Path(tmp)
@@ -209,17 +210,22 @@ def build_textures(jp, cn, stage_files, *, original_path=None, report=None):
             donors.update({HOME_JP + name: item for name, item in home_donors.items()})
             results = outcomes[layer] = {s: retained_outcome(s, targets.get(s), jp_digest) for s in catalog}
             ready = set()
+            preserved = set()
             for i, suffix in enumerate(selected):
                 if suffix not in targets or suffix not in donors:
                     region = "日服" if suffix not in targets else "国服"
                     results[suffix] = {"status": "skipped", "reason": f"{region}本层的官方清单或本机资源缺少对应图片"}
                     continue
                 target, donor = targets[suffix], donors[suffix]
+                path = Path(target["path"]).resolve()
+                rel = path.relative_to(jp).as_posix()
+                if retained_packs and rel in retained_packs:
+                    results[suffix] = {"status": "skipped", "reason": retained_packs[rel], "retained_pack": rel}
+                    preserved.add(suffix)
+                    continue
                 if not banner_is_current(suffix, target, donor, jp_digest, cn_digest):
                     results[suffix] = {"status": "skipped", "reason": "两服横幅素材与已审查的同一期活动图不一致"}
                     continue
-                path = Path(target["path"]).resolve()
-                rel = path.relative_to(jp).as_posix()
                 off, slot = target["offset"], target["slot"]
                 address = (rel, off, slot)
                 if address in checked_addresses:
@@ -291,14 +297,16 @@ def build_textures(jp, cn, stage_files, *, original_path=None, report=None):
                 outcome.update(status="replaced", rule="numbered_family" if suffix not in SUFFIXES and suffix not in STANDALONE else "reviewed")
                 ready.add(suffix)
             for group in (TITLE_COMPONENTS, SURVEY_COMPONENTS):
-                if group.intersection(catalog) and not group.issubset(ready):
+                if preserved.intersection(group):
+                    retained_components.setdefault(layer, set()).update(group)
+                if group.intersection(catalog) and not group.issubset(ready | preserved):
                     incomplete_components.update(group)
-    for results in outcomes.values():
-        for path in incomplete_components.intersection(results):
+    for layer, results in outcomes.items():
+        for path in (incomplete_components | retained_components.get(layer, set())).intersection(results):
             if results[path]["status"] == "replaced":
                 results[path] = {"status": "skipped", "reason": "拼合标题的其他笔画或图层缺失或不兼容"}
     for layer, suffix, (rel, off, slot), path, target, segment, dimensions in pending:
-        if suffix in incomplete_components:
+        if suffix in incomplete_components or suffix in retained_components.get(layer, ()):
             continue
         original = _checked(resolver(path), target["size"], target["crc"])
         dest = stage / rel
