@@ -6,7 +6,7 @@ import struct
 import tempfile
 from pathlib import Path
 
-from graphics_fitted_titles import fit_title
+from graphics_fitted_titles import fit_mailbox_pixels
 from graphics_reviewed import (HOME_CN, HOME_JP, HOME_NAMES, HOME_SPRITES, STANDALONE, SURVEY_COMPONENTS,
                                banner_is_current, compact_banner, retained_outcome, segment_reader)
 from local_catalog import _manifest, reader_command
@@ -153,6 +153,16 @@ def _copy_geometry(target, donor):
     return bytes(data)
 
 
+def _verify_sprite_metadata(target, candidate):
+    # Only the file length and the Sprite object's data offset/length may change.
+    # The original metadata includes the engine version, platform, type trees and object IDs.
+    original = target["data"]
+    record = target["sprite"][1]
+    for start, end in ((0, 24), (32, record + 8), (record + 20, target["base"])):
+        if candidate[start:end] != original[start:end]:
+            raise ValueError("日服精灵的序列化版本、平台、类型树或对象元数据发生变化")
+
+
 def _inventory_report(catalogs, outcomes):
     paths = sorted(set.union(*catalogs.values()))
     atlases = [path for path in paths if path.lower().endswith(".spriteatlas")]
@@ -266,6 +276,7 @@ def build_textures(jp, cn, stage_files, *, original_path=None, report=None, reta
                 for node in jnodes:
                     node["length"] = (directory / f"{node['index']}.node").stat().st_size
                 checked = _parts(directory, jnodes, jasset, Path(suffix).stem)
+                _verify_sprite_metadata(left, checked["data"])
                 _, _, ss, n = checked["sprite"]
                 _, _, ds, dn = right["sprite"]
                 if checked["data"][checked["mesh"]:ss+n] != right["data"][right["mesh"]:ds+dn]:
@@ -275,24 +286,26 @@ def build_textures(jp, cn, stage_files, *, original_path=None, report=None, reta
                 except ValueError as exc:
                     if "超过清单为该资源预留的空间" not in str(exc):
                         raise
-                    segment = fit_title(suffix, jp, directory, other, jnodes, jasset, slot)
-                    if segment is not None:
-                        outcome.update(optional_type_tree_omitted=True, pixel_exact=True)
+                    fallback = fit_mailbox_pixels(suffix, directory / "segment", other / "segment", right, pixels)
+                    if fallback is not None:
+                        compact, error = fallback
+                        quality = {"alpha_max_error": error, "rgb_exact": True}
                     else:
                         fallback = compact_banner(suffix, right, pixels)
                         if fallback is None:
-                            outcome.update(status="skipped", reason="标准编码超出预留空间，当前素材或播放器不适用精确版本回退")
+                            outcome.update(status="skipped", reason="保留日服类型树及完整像素后超出资源段容量，没有适用的图片回退")
                             continue
                         compact, error = fallback
-                        left["stream"].write_bytes(compact)
-                        try:
-                            segment = _repack(directory, jnodes, slot)
-                        except ValueError as retry_exc:
-                            if "超过清单为该资源预留的空间" not in str(retry_exc):
-                                raise
-                            outcome.update(status="skipped", reason="保留透明度且限制 RGB 误差后仍超出资源段容量")
-                            continue
-                        outcome.update(rgb_max_error=error, alpha_exact=True)
+                        quality = {"rgb_max_error": error, "alpha_exact": True}
+                    left["stream"].write_bytes(compact)
+                    try:
+                        segment = _repack(directory, jnodes, slot)
+                    except ValueError as retry_exc:
+                        if "超过清单为该资源预留的空间" not in str(retry_exc):
+                            raise
+                        outcome.update(status="skipped", reason="保留日服类型树且限制逐像素误差后仍超出资源段容量")
+                        continue
+                    outcome.update(quality)
                 pending.append((layer, suffix, address, path, target, segment, left["dimensions"]))
                 outcome.update(status="replaced", rule="numbered_family" if suffix not in SUFFIXES and suffix not in STANDALONE else "reviewed")
                 ready.add(suffix)

@@ -73,7 +73,7 @@ def runtime_retained_packs(jp):
     retained = {}
     for name in native_install.RUNTIME_VERIFIED_ORIGINALS:
         if native_install.requires_official_bytes(name, native_install.target_digest(jp, name)):
-            retained[name] = f"日服已在运行时因 CRC 校验失败移除过 {Path(name).name}，保留该包的原始内容。"
+            retained[name] = f"该包旧版的邮箱图片加载失败后，日服核对 CRC 并移除了 {Path(name).name}。本次保留原包。"
     return retained
 
 
@@ -238,6 +238,7 @@ def describe(stage):
     report = json.loads((stage / "report.json").read_bytes())
     plan = json.loads((stage / "plan.json").read_bytes())
     print(f"文本替换条件：{mode_label(plan.get('mode'))}")
+    update_workflow.print_hot_versions("本次补丁使用的资源", plan.get("versions"))
     for layer in ("active", "builtin"):
         section = report[layer]
         if section.get("skipped"):

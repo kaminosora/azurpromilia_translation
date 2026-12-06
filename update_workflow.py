@@ -101,6 +101,12 @@ def prepare_locked(install, state, *, recover):
     return result
 
 
+def print_hot_versions(label, versions):
+    active = versions.get("active") if isinstance(versions, dict) else None
+    if isinstance(active, dict) and active.get("CN") and active.get("JP"):
+        print(f"{label}：国服热更 {active['CN']}，日服热更 {active['JP']}。")
+
+
 def show_status(jp, state):
     install = NativeInstallation(jp, state)
     with exclusive(install.lock):
@@ -117,6 +123,7 @@ def show_status(jp, state):
               "awaiting_download": "无下载冲突的原件已还原，等待日服官方续传",
               "restoring": "还原中断，请先重新执行「还原日服原件」", "restored": "已完成还原"}
     print("最近操作：" + phases[phase])
+    print_hot_versions("上次登记的补丁使用的资源", status.get("versions"))
     if phase in ("installed", "applying", "restoring"):
         from coverage_report import mode_label
         print("安装记录的文本模式：" + mode_label(status.get("mode")))

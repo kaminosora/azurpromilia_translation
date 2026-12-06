@@ -23,8 +23,8 @@ MANIFEST = re.compile(rf"(?:StreamingAssets/\.res/{PKG}|\.res/{PKG}/ManifestFile
 SHA256 = re.compile(r"[0-9a-f]{64}")
 CLIENT_METADATA = {"../manifest.json", "../UnityPlayer.dll"}
 
-# The JP client deletes this pack on use when its content differs from this
-# official baseline. Keep the rule scoped to the observed region, layer and bytes.
+# JP logs show a sprite load failure followed by CRC verification and removal of
+# the old translated pack. A normal successful load's CRC policy is unknown.
 RUNTIME_VERIFIED_ORIGINALS = {
     ".res/default_package/BundleFiles/qdfevq5hs3qgubrgdwoyua.r":
         "f4f0fc7598c91ee19dcb78db6553374afb9776969182bf3a4369c529e69a8061",
@@ -50,6 +50,22 @@ def checked_mode(mode):
     from gameplay import MODES
     require(mode in MODES, "补丁缺少有效文本模式，请用当前工具重新生成后替换。原有备份可继续还原。")
     return mode
+
+
+def check_texture_stage(stage, plan):
+    if not any("texture" in str(row.get("kind", "")).split("+") for row in plan["entries"]):
+        return
+    try:
+        report = json.loads(local_path(stage, "report.json").read_bytes())
+        images = report["texture_selection"]["images"]
+        require(isinstance(images, list), "图片明细格式错误")
+        for image in images:
+            for layer in image["layers"].values():
+                if layer.get("optional_type_tree_omitted"):
+                    raise ValueError(f"旧补丁省略了图片的 Unity 类型信息：{image['path']}。"
+                                     "请用当前助手重新生成补丁。原有还原备份可继续使用。")
+    except (FileNotFoundError, KeyError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+        raise ValueError("无法从补丁的图片明细核实 Unity 类型信息，请重新生成补丁。") from exc
 
 
 def digest(path):
@@ -305,7 +321,7 @@ class NativeInstallation:
         for item in files:
             counts[item["status"]] = counts.get(item["status"], 0) + 1
         return {"phase": receipt["phase"], "mode": receipt.get("mode"), "same_version": self.same_version(receipt),
-                "files": files, "counts": counts}
+                "versions": receipt.get("versions"), "files": files, "counts": counts}
 
     def check_old_version(self, old, planned_originals):
         residual = [row["path"] for row in self.inspect_files(old, backups=False)
@@ -456,6 +472,7 @@ class NativeInstallation:
         require(plan.get("source_regions") == ["CN", "JP"],
                 "此补丁未登记国服和日服双端来源，请使用当前工具重新生成，再执行替换。")
         mode = checked_mode(plan.get("mode"))
+        check_texture_stage(stage, plan)
         declared = checked_manifests(plan.get("manifests", {}))
         require(declared, "暂存计划缺少客户端版本清单")
         planned_originals = {e["path"]: e["original_sha256"] for e in entries}

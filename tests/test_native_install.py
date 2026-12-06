@@ -117,6 +117,25 @@ class NativeTransactionTests(unittest.TestCase):
         self.restore()
         self.check(self.originals)
 
+    def test_legacy_texture_stage_requires_intact_type_information(self):
+        plan = json.loads(self.planfile.read_bytes())
+        plan["entries"][-1]["kind"] = "static+texture"
+        self.planfile.write_text(json.dumps(plan))
+        with self.assertRaisesRegex(ValueError, "图片明细"):
+            self.install()
+        layers = {"builtin": {"status": "replaced", "optional_type_tree_omitted": True}}
+        report = {"texture_selection": {"images": [{"path": "mailbox.png", "layers": layers}]}}
+        reportfile = self.stage / "report.json"
+        reportfile.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "mailbox.png"):
+            self.install()
+        self.assertFalse(self.installation().receipt.exists())
+        self.check(self.originals)
+        del layers["builtin"]["optional_type_tree_omitted"]
+        reportfile.write_text(json.dumps(report))
+        self.assertEqual(self.install()["action"], "applied")
+        self.assertEqual(self.restore()["action"], "restored")
+
     def test_uncached_mode_preview_leaves_install_alone_and_apply_rebuilds_from_originals(self):
         from contextlib import redirect_stdout
         from io import StringIO
