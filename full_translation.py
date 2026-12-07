@@ -351,16 +351,13 @@ def main(argv=None):
         update_workflow.show_status(jp, args.state)
         return
     if args.action in ("prepare-update", "recover-update"):
-        result = update_workflow.prepare_update(jp, args.state, recover=args.action == "recover-update")
+        result = update_workflow.prepare_update(jp, args.state, recover=True)
         print("更新准备结果：" + json.dumps(result, ensure_ascii=False))
         if result["action"] == "no_backup":
             print("没有本工具登记的补丁。可运行官方更新，整个客户端的完整性请以官方检查为准。")
         elif result["action"] == "official_download_pending":
             update_workflow.print_download_handoff(result)
         elif result["action"] == "version_changed":
-            restored = result.get("targeted_recovery", {}).get("files", 0)
-            print(f"已按当前清单定点恢复 {restored} 个文件，剩余已知旧补丁 0 个。")
-            update_workflow.print_missing(result)
             print("先在官方客户端完成资源检查和所需下载。两服资源就绪后，可执行「替换并启动游玩」或「更新后仅替换」。")
         else:
             print("已核对并恢复本工具登记的日服原件，可运行官方更新。")

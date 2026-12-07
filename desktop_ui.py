@@ -3,6 +3,7 @@
 import ctypes
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import queue
 import subprocess
@@ -328,6 +329,8 @@ class TranslationWindow:
         label(bar, "运行记录", size=16, bold=True).pack(side="left")
         ttk.Button(bar, text="复制记录", style="Plain.TButton", cursor="hand2",
                    command=self.copy_log).pack(side="right")
+        ttk.Button(bar, text="打开查更记录目录", style="Plain.TButton", cursor="hand2",
+                   command=self.open_preparation_logs).pack(side="right", padx=self.u(6))
         frame = tk.Frame(page, bg=PAPER, highlightbackground=LINE, highlightthickness=1)
         frame.pack(fill="both", expand=True)
         self.log = tk.Text(frame, bg=PAPER, fg=INK, font=(FAMILY, 9), bd=0, highlightthickness=0,
@@ -366,6 +369,19 @@ class TranslationWindow:
         self.root.clipboard_append(self.log.get("1.0", "end-1c"))
         if not self.busy:
             self.status("已复制运行记录。")
+
+    def open_preparation_logs(self):
+        from native_install import NativeInstallation
+        try:
+            jp = self.vars["jp"].get().strip()
+            if not jp:
+                raise ValueError("请先在路径设置中选择日服目录。")
+            folder = NativeInstallation(jp, PROJECT / "local-state").state / "logs"
+            if not folder.is_dir():
+                raise ValueError("这个日服安装还没有保存的查更记录。")
+            os.startfile(str(folder))
+        except (OSError, ValueError) as exc:
+            self.status(str(exc), ERROR)
 
     def form(self):
         return {key: var.get().strip() for key, var in self.vars.items()}
@@ -548,14 +564,17 @@ class TranslationWindow:
                 break
             action = self.busy
             if kind == "line":
-                self.append(value)
-                if value.strip():
-                    self.last_line = value.strip()
                 if value.startswith(("还原结果：", "更新准备结果：")):
                     try:
                         self.result = json.loads(value.partition("：")[2])
                     except ValueError:
                         pass
+                    else:
+                        if value.startswith("更新准备结果："):
+                            continue  # The preparation workflow prints the same decisions in Chinese.
+                self.append(value)
+                if value.strip():
+                    self.last_line = value.strip()
                 if value.startswith("资源分卷统计："):
                     try:
                         self.result["pack_stats"] = pack_summary(json.loads(value.partition("：")[2]))

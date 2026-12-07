@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 from translate import DEFAULTS, PROJECT, atomic_write, closed_game, data_dir, exclusive
-from version_preflight import download_snapshot, ensure_no_target_downloads, file_stamp
+from version_preflight import download_snapshot, ensure_no_target_downloads, file_stamp, selected_manifest
 
 
 PKG = r"[a-z0-9_]+_package"
@@ -279,6 +279,11 @@ class NativeInstallation:
         require(isinstance(waiting, list) and all(isinstance(name, str) for name in waiting) and
                 set(waiting) <= {item["path"] for item in r["entries"]} and
                 (r["phase"] != "awaiting_download" or waiting), "原版下载交接记录无效")
+        unpatched = r.get("unpatched_text_sources", {})
+        require(isinstance(unpatched, dict) and all(isinstance(name, str) and RESOURCE.fullmatch(name)
+                and isinstance(value, str) and SHA256.fullmatch(value) for name, value in unpatched.items())
+                and not set(unpatched).intersection(item["path"] for item in r["entries"]),
+                "补丁计划以外的文本原件核验记录无效")
         return r
 
     def same_version(self, receipt):
@@ -331,20 +336,38 @@ class NativeInstallation:
                 "已保留旧操作记录，受影响路径：" + "、".join(residual))
 
     def check_download_completion(self, receipt):
+        stamps = {}
         if receipt:
             ensure_no_target_downloads(self.jp, receipt["entries"])
+            from targeted_recovery import verify_language_rollover
+            try:
+                stamps = verify_language_rollover(self.jp, receipt["manifests"])
+                if not stamps:
+                    # A reduced plan can omit either required source. Preserve its official
+                    # baseline across a crash/rollback until a newer catalog replaces it.
+                    for name, expected in receipt.get("unpatched_text_sources", {}).items():
+                        path = local_path(self.jp, name)
+                        before = file_stamp(path)
+                        require(digest(path) == expected and file_stamp(path) == before,
+                                f"计划以外的日服文本原件已变化：{name}")
+                        stamps[name] = before
+                    ensure_no_target_downloads(self.jp, stamps)
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"安装前尚未核实当前日服清单的主文本表和字符串池。{exc}。"
+                                 "请从日服官方启动器进入游戏完成热更，退出游戏和托盘启动器后再替换。") from exc
             waiting = receipt.get("download_targets", [])
             if waiting:
                 if not self.same_version(receipt):
                     from targeted_recovery import check_current_downloads
                     check_current_downloads(self, receipt)
-                    return
+                    return stamps
                 originals = {item["path"]: item["original_sha256"] for item in receipt["entries"]}
                 for name in waiting:
                     current = target_digest(self.jp, name)
                     require(current == originals[name],
                             f"此前交给官方续传的原件尚未到位：{name}。请先执行「意外热更后恢复」，"
                             "并通过日服官方客户端完成资源更新，再退出游戏和启动器。")
+        return stamps
 
     def commit_files(self, receipt, sources, field, *, missing=(), deferred=None, check_downloads=None):
         deferred = deferred or {}
@@ -481,7 +504,14 @@ class NativeInstallation:
         version = identity(self.jp, entries, declared)
         check_plan_version(version, declared)
         old = self.load()
-        self.check_download_completion(old)
+        required_sources = self.check_download_completion(old)
+        if required_sources:
+            for package in ("raw_base_package", "raw_streaming_package"):
+                path, checksum = selected_manifest(self.jp, package, "active")
+                name = path.relative_to(self.jp).as_posix()
+                require(declared.get(name) == checksum or
+                        declared.get(name.removesuffix(".bytes") + ".hash") == digest(path.with_suffix(".hash")),
+                        f"安装计划缺少当前日服文本清单的摘要，请重新生成补丁：{name}")
         old_entries = {}
         previous = {}
         previous_version = old is not None and not self.same_version(old)
@@ -546,7 +576,18 @@ class NativeInstallation:
         watched = {item["path"] for item in entries}
         if old:
             watched.update(item["path"] for item in old["entries"])
-        check_downloads = partial(ensure_no_target_downloads, self.jp, watched)
+        watched.update(required_sources)
+
+        def check_downloads():
+            ensure_no_target_downloads(self.jp, watched)
+            for name, stamp in required_sources.items():
+                if name not in planned_originals:
+                    try:
+                        current_stamp = file_stamp(local_path(self.jp, name))
+                    except FileNotFoundError:
+                        current_stamp = None
+                    require(current_stamp == stamp,
+                            f"提交期间新版文本原件已变化：{name}。请在官方客户端完成热更后重试。")
         check_downloads()
         for item in entries:
             name = item["path"]
@@ -558,6 +599,10 @@ class NativeInstallation:
                 require(digest(backup) == item["original_sha256"], f"原版备份损坏：{name}")
         r = {"schema": 1, "installation": self.location, "phase": "applying", "entries": entries, "plan_id": plan_id, "mode": mode,
              "previous": previous, "manifests": declared, "identity": version, "versions": plan.get("versions")}
+        unpatched = {name: digest(local_path(self.jp, name)) for name in required_sources if name not in new_names
+                     and name not in old_entries}
+        if unpatched:
+            r["unpatched_text_sources"] = unpatched
         require(self.same_version(r), "备份期间游戏发生更新，未写入游戏")
         self.check_download_completion(old)
         check_downloads()

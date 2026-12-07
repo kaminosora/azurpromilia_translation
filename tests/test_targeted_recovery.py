@@ -78,6 +78,132 @@ class TargetedRecoveryTests(unittest.TestCase):
                 records[name] = {"size": len(raw), "crc": zlib.crc32(raw)}
         return records
 
+    def register_old_catalog(self, package, *, keep=True):
+        directory = self.jp / ".res" / package / "ManifestFiles"
+        current = directory / f"0release_{package}_2.bytes"
+        old = directory / f"0release_{package}_1.bytes"
+        data = current.read_bytes()[:-1] + b"1"
+        if keep:
+            old.write_bytes(data)
+            old.with_suffix(".hash").write_text(hashlib.md5(data).hexdigest(), encoding="ascii")
+        receipt = self.install.load()
+        path = old.relative_to(self.jp).as_posix()
+        receipt["identity"]["revisions"].append(path)
+        receipt["identity"]["hashes"][path] = receipt["manifests"][path] = sha(data)
+        self.install.journal(receipt)
+        return old, current
+
+    def test_retired_cache_restores_original_only_at_previous_path_and_is_repeatable(self):
+        name = self.names[2]
+        old, current = self.register_old_catalog(self.package)
+        def records(groups):
+            found = self.current_records(groups)
+            if any(Path(group["catalog"]) == old for group in groups.values()):
+                found[name] = {"size": len(self.original[name]), "crc": zlib.crc32(self.original[name])}
+            return found
+        self.records.side_effect = records
+        result = recovery.recover(self.install)
+        self.assertEqual(result["restored_retired"], [name])
+        self.assertEqual(result["retired_catalogs"], {name: current.relative_to(self.jp).as_posix()})
+        self.assertEqual((self.jp / name).read_bytes(), self.original[name])
+        self.assertEqual(recovery.recover(self.install)["restored_retired"], [])
+        self.assertFalse((self.jp / name).with_name("successor.r").exists())
+
+    def test_retired_restore_requires_trusted_old_catalog_if_present_and_sha_verified_backup(self):
+        name = self.names[2]
+        old, _ = self.register_old_catalog(self.package)
+        def skipped_reason():
+            result = recovery.recover(self.install)
+            self.assertIn(name, result["still_patched"])
+            return next(row["reason"] for row in result["skipped"] if row["path"] == name)
+        self.assertIn("旧清单无法确认原件", skipped_reason())  # Recorded catalog does not contain the pack.
+        old.write_bytes(b"unrelated catalog")
+        self.assertIn("旧清单与收据摘要不同", skipped_reason())
+        old.unlink()
+        backup = self.install.backup(self.items[2])
+        backup.write_bytes(b"wrong original")
+        self.assertIn("备份缺失", skipped_reason())
+        backup.write_bytes(self.original[name])
+        self.assertEqual(recovery.recover(self.install)["restored_retired"], [name])
+        (self.jp / name).unlink()
+        self.assertIn(name, recovery.recover(self.install)["missing"])
+        self.assertFalse((self.jp / name).exists())
+
+    def test_retired_restore_preserves_unknown_or_downloading_target(self):
+        name = self.names[2]
+        self.register_old_catalog(self.package, keep=False)
+        path = self.jp / name
+        path.write_bytes(b"new content")
+        self.assertNotIn(name, recovery.recover(self.install)["restored"])
+        self.assertEqual(path.read_bytes(), b"new content")
+        path.write_bytes(self.patched[name])
+        part = self.jp / ".res" / self.package / "TempFiles/retired.r.part"
+        part.parent.mkdir()
+        part.write_bytes(b"pending download")
+        with self.assertRaisesRegex(ValueError, "未完成的热更下载"):
+            recovery.recover(self.install)
+        self.assertEqual(path.read_bytes(), self.patched[name])
+        self.assertEqual(part.read_bytes(), b"pending download")
+
+    def test_update_handoff_requires_verified_successors_even_if_stage_drops_both_names(self):
+        import native_install
+        import update_workflow
+        packages = (self.package, "raw_streaming_package")
+        for package in packages:
+            self.register_old_catalog(package, keep=False)
+        name = self.names[2]
+        for unchanged in (self.names[0], self.names[1], self.names[3]):
+            (self.jp / unchanged).write_bytes(self.original[unchanged])
+        with patch.object(update_workflow, "closed_game"), patch.object(recovery.local_catalog, "reader_command",
+                return_value={"error": "新版字符串池尚未下载"}):
+            result = update_workflow.prepare_locked(self.install, self.install.state, recover=True)
+        self.assertEqual(result["targeted_recovery"]["restored_retired"], [name])
+        self.assertEqual(update_workflow.pending_update(self.install), "ready")
+        source = self.jp.parent.parent / "stage"
+        source.mkdir()
+        entry = self.items[0]
+        (source / "files").mkdir()
+        (source / "files/resources.assets").write_bytes(self.patched[entry["path"]])
+        (source / "plan.json").write_text(json.dumps({"schema": 1, "source_regions": ["CN", "JP"], "mode": "cautious",
+            "manifests": recovery.snapshot(self.jp), "entries": [entry]}))
+        with patch.object(recovery.local_catalog, "reader_command", return_value={"error": "新版字符串池尚未下载"}):
+            with self.assertRaisesRegex(ValueError, "新版字符串池尚未下载"):
+                self.install.apply(source)
+        pool, table = [self.jp / ".res" / pkg / "BundleFiles" / "new.r" for pkg in packages]
+        data = b"new official pack"
+        records = {key: {"path": str(path), "crc": zlib.crc32(data), "size": len(data)}
+                   for key, path in (("pool", pool), ("table", table))}
+        pool.write_bytes(data)
+        table.parent.mkdir(exist_ok=True)
+        table.write_bytes(b"x" * len(data))
+        with patch.object(recovery.local_catalog, "reader_command", return_value=records), \
+                patch.object(native_install, "closed_game"):
+            with self.assertRaisesRegex(ValueError, "未通过当前官方清单"):
+                self.install.apply(source)
+            table.write_bytes(data)
+            part = table.parent.parent / "TempFiles/new.part"
+            part.parent.mkdir()
+            part.touch()
+            with self.assertRaisesRegex(ValueError, "未完成的热更下载"):
+                self.install.apply(source)
+            part.unlink()
+            copy = native_install.copy_atomically
+            def lose_successor(source_file, destination, *args, **kwargs):
+                if destination == self.jp / entry["path"]:
+                    table.unlink()
+                return copy(source_file, destination, *args, **kwargs)
+            with patch.object(native_install, "copy_atomically", side_effect=lose_successor):
+                with self.assertRaisesRegex(ValueError, "提交期间新版文本原件已变化"):
+                    self.install.apply(source)
+            with self.assertRaisesRegex(ValueError, "安装前尚未核实"):
+                self.install.apply(source)
+            self.assertEqual((self.jp / entry["path"]).read_bytes(), self.original[entry["path"]])
+            table.write_bytes(data)
+            self.assertEqual(self.install.apply(source)["action"], "applied")
+            self.assertEqual(self.install.apply(source)["action"], "already_applied")
+        self.assertEqual(pool.read_bytes(), data)
+        self.assertEqual(table.read_bytes(), data)
+
     def test_only_current_authority_and_matching_backups_restore(self):
         result = recovery.recover(self.install)
         self.assertEqual(result["restored"], self.names[:2] + self.names[-1:])

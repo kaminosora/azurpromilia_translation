@@ -130,3 +130,27 @@ class OfficialUpdateTest(unittest.TestCase):
         info = official_update.inspect_updates(self.jp)
         self.assertEqual(info["reason"], "no_official_result")
         self.assertEqual(info["status"], "unknown")
+
+    def test_cancel_after_catalog_update_keeps_downloader_distinct_from_payload(self):
+        def transition(clock, old, new):
+            return (f"[{clock}][1][Important]-[None]-Lens.Gameplay.Managers.Fsm{old} --> "
+                    f"Lens.Gameplay.Managers.Fsm{new}\n")
+
+        finished = transition("22:02:00", "CreatePackageDownloader", "DownloadPackageOver")
+        catalog = transition("22:03:00", "UpdatePackageVersion", "UpdatePackageManifest")
+        catalog += transition("22:03:02", "UpdatePackageManifest", "PreDownloadImportFiles")
+        downloader = transition("22:03:04", "PreDownloadImportFiles", "CreatePackageDownloader")
+        self.log.write_text(finished + catalog + downloader + "[Login] example-private-token\n")
+        session = official_update.latest_hotfix_session(self.jp)
+        self.assertEqual([e[0] for e in session["events"]], ["catalog_start", "catalog_done", "downloader"])
+        notice = "\n".join(official_update.hotfix_lines(session))
+        self.assertIn("第 4 行", notice)
+        self.assertIn("未记录进入资源文件下载", notice)
+        self.assertNotIn("private-token", notice)
+        self.log.write_text(catalog + downloader + transition("22:03:06", "CreatePackageDownloader", "DownloadPackageFiles")
+                            + transition("22:03:07", "DownloadPackageFiles", "DownloadPackageOver"))
+        notice = "\n".join(official_update.hotfix_lines(official_update.latest_hotfix_session(self.jp)))
+        self.assertIn("进入下载收尾阶段", notice)
+        self.assertNotIn("未记录进入", notice)
+        self.log.with_name("MJLog_2026_1201_2200_30.log").write_text("Startup only")
+        self.assertEqual(official_update.latest_hotfix_session(self.jp)["events"], [])

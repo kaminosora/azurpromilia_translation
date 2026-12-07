@@ -106,6 +106,23 @@ class DesktopWindowTest(unittest.TestCase):
         self.assertEqual(self.app.page, "log")
         self.assertIn("版本已变化", self.app.footer.cget("text"))
 
+    def test_open_preparation_logs_uses_the_selected_installation(self):
+        from native_install import NativeInstallation
+        with TemporaryDirectory() as temp, patch("desktop_ui.os.startfile") as open_folder:
+            project = Path(temp)
+            jp = project / "AZUPRO_JP/AzurPromiliaJP_Data"
+            jp.mkdir(parents=True)
+            (jp / "resources.assets").write_bytes(b"original")
+            logs = NativeInstallation(jp, project / "local-state").state / "logs"
+            self.app.vars["jp"].set(str(jp))
+            with patch("desktop_ui.PROJECT", project):
+                self.app.open_preparation_logs()
+                self.assertIn("还没有保存", self.app.footer.cget("text"))
+                open_folder.assert_not_called()
+                logs.mkdir(parents=True)
+                self.app.open_preparation_logs()
+                open_folder.assert_called_once_with(str(logs))
+
     def test_restore_buttons_distinguish_official_handoff_from_completion(self):
         for action, prefix in (("guarded-start", "更新准备结果"), ("restore", "还原结果")):
             with self.subTest(action=action):

@@ -98,8 +98,14 @@ function Load-Manifest($name) {
 function Pack-Path($mf, $pack) {
     $path = [AzurPromiliaJP2TC.Core.YooManifest]::ResolvePackFilePath(
         $p.data, $mf.PackageName, $pack.Name, $p.layer -eq 'active')
+    if ($p.verify_only -and (!$path -or ![IO.File]::Exists($path))) {
+        throw "当前日服清单所需的原件尚未下载：$($mf.PackageName)/$($pack.Name)"
+    }
     if (!$path -or [IO.Path]::GetFileName($path) -ne $pack.Name) { throw "Resource missing: $($pack.Name)" }
     $errorsFound = $mf.VerifyPackFile($path)
+    if ($p.verify_only -and $errorsFound.Count -gt 0) {
+        throw "当前日服清单所需的原件未通过完整性校验：$path"
+    }
     if ($errorsFound.Count -gt 0) { throw "Resource mismatches manifest: $path" }
     return $path
 }
@@ -109,7 +115,7 @@ $assets = @($base.Assets | Where-Object PathKey -eq 1)
 if ($assets.Count -ne 1) { throw 'String pool locator is missing or ambiguous' }
 $pack = $base.Packs[$base.Bundles[$assets[0].BundleIndex].PackId]
 $poolPath = Pack-Path $base $pack
-$poolHash = (Get-FileHash -LiteralPath $poolPath -Algorithm SHA256).Hash.ToLowerInvariant()
+if (!$p.verify_only) { $poolHash = (Get-FileHash -LiteralPath $poolPath -Algorithm SHA256).Hash.ToLowerInvariant() }
 $poolBytes = [AzurPromiliaJP2TC.Core.MmapCodec]::DecodeFile($poolPath)
 $pool = [AzurPromiliaJP2TC.Core.VStringPool]::new($poolBytes)
 if ($pool.GetString(1) -ine 'Assets/ResourcesAssets/Config/VString/vstring.bytes') { throw 'Unrecognized string pool asset' }
@@ -125,6 +131,11 @@ if ($p.allow_missing_table -and $p.layer -eq 'builtin') {
     }
 }
 $tablePath = Pack-Path $stream $location.Item2
+if ($p.verify_only) {
+    @{pool=@{path=$poolPath; size=$pack.Size; crc=[uint32]$pack.Crc};
+      table=@{path=$tablePath; size=$location.Item2.Size; crc=[uint32]$location.Item2.Crc}} | ConvertTo-Json -Compress
+    return
+}
 $tableHash = (Get-FileHash -LiteralPath $tablePath -Algorithm SHA256).Hash.ToLowerInvariant()
 $tableBytes = [AzurPromiliaJP2TC.Core.MmapCodec]::DecodeFile($tablePath)
 $index = [AzurPromiliaJP2TC.Core.LanguageTableCodec]::ReadIndex($tableBytes)
@@ -135,6 +146,50 @@ if (!$index.LangTables.ContainsKey($p.locale)) { throw "Missing locale: $($p.loc
   table_count=$index.LangTables[$p.locale].Count; pool_count=$pool.Count;
   table_sha=$tableHash; pool_sha=$poolHash} | ConvertTo-Json -Compress
 """
+
+
+def language_rollover_records(data_dir, manifests):
+    """Locate both required active packs if a recorded language catalog has changed."""
+    data_dir = Path(data_dir)
+    packages = ("raw_base_package", "raw_streaming_package")
+    previous = {}
+    for package in packages:
+        for folder in (f".res/{package}/ManifestFiles", f"StreamingAssets/.res/{package}"):
+            stems = {name.rsplit(".", 1)[0] for name in manifests if name.rpartition("/")[0] == folder
+                     and name.endswith((".hash", ".bytes")) and name.rsplit(".", 1)[0].rsplit("_", 1)[-1].isdigit()}
+            if stems:
+                previous[package] = max(stems, key=lambda stem: int(stem.rsplit("_", 1)[1]))
+                break
+    # A full gameplay-text plan consumes these catalogs together. Receipts for
+    # isolated native assets retain their per-entry checks in native_install.
+    if len(previous) != len(packages):
+        return {}
+    sources = {package: _manifest(data_dir, package, "active") for package in previous}
+    changed = False
+    for package, (path, checksum) in sources.items():
+        before = previous[package]
+        name = path.relative_to(data_dir).as_posix()
+        if name != before + ".bytes":
+            changed = True
+        elif name in manifests:
+            changed |= checksum != manifests[name]
+        else:
+            changed |= digest(path.with_suffix(".hash")) != manifests[before + ".hash"]
+    if not changed:
+        return {}
+    params = {package: path for package, (path, _) in sources.items()}
+    result = reader_command("try {\n" + _DECODE + "\n} catch { @{error=$_.Exception.Message} | ConvertTo-Json -Compress }",
+                            params | {"data": data_dir, "layer": "active", "verify_only": True}, offline=True)
+    if result.get("error"):
+        raise ValueError(result["error"])
+    if any(_manifest(data_dir, package, "active") != value for package, value in sources.items()):
+        raise ValueError("核验当前文本原件期间官方清单又发生变化")
+    required = {}
+    for key in ("pool", "table"):
+        record = result[key]
+        name = Path(record["path"]).resolve().relative_to(data_dir).as_posix()
+        required[name] = ("crc32", int(record["size"]), int(record["crc"]))
+    return required
 
 
 def prepare(data_dir: Path, region: str, layer: str, out_dir: Path, *, allow_missing_table=False):

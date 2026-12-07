@@ -21,6 +21,62 @@ INITIALIZE_TARGET = re.compile(
     + VECTOR + rb"\s*"
 )
 
+FSM_TRANSITION = re.compile(
+    rb"\[([0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?)\]\[[0-9]+\]\[Important\]-\[None\]-"
+    rb"Lens\.Gameplay\.Managers\.(Fsm[A-Za-z]+) --> Lens\.Gameplay\.Managers\.(Fsm[A-Za-z]+)\s*"
+)
+HOTFIX_STAGES = {
+    (b"FsmUpdatePackageVersion", b"FsmUpdatePackageManifest"): "catalog_start",
+    (b"FsmUpdatePackageManifest", b"FsmPreDownloadImportFiles"): "catalog_done",
+    (b"FsmPreDownloadImportFiles", b"FsmCreatePackageDownloader"): "downloader",
+    (b"FsmCreatePackageDownloader", b"FsmDownloadPackageFiles"): "downloading",
+    (b"FsmCreatePackageDownloader", b"FsmDownloadPackageOver"): "download_over",
+    (b"FsmDownloadPackageFiles", b"FsmDownloadPackageOver"): "download_over",
+}
+STAGE_LABELS = {"catalog_start": "开始更新资源清单", "catalog_done": "结束清单更新阶段",
+                "downloader": "创建资源下载器", "downloading": "进入资源文件下载阶段",
+                "download_over": "进入下载收尾阶段"}
+
+
+def latest_hotfix_session(jp):
+    """Only surface recognized transitions from the latest log, without account data."""
+    folder = Path(jp).parent / "PersistentDataPath/Log"
+    try:
+        path = max((p for p in folder.glob("MJLog_*.log") if LOG_NAME.fullmatch(p.name)), default=None)
+        if path is None:
+            return None
+        events = []
+        with path.open("rb") as stream:
+            for number, line in enumerate(stream, 1):
+                if b" --> " not in line:
+                    continue
+                match = FSM_TRANSITION.fullmatch(line)
+                if not match:
+                    continue
+                stage = HOTFIX_STAGES.get((match[2], match[3]))
+                if stage == "catalog_start":
+                    events = []
+                elif not events or not stage:
+                    continue
+                events.append((stage, match[1].decode("ascii"), number))
+        return {"file": path.name, "events": events}
+    except OSError:
+        return None
+
+
+def hotfix_lines(session):
+    if not session or not session["events"]:
+        return ["最近一次游戏日志未提供可识别的热更阶段。"]
+    lines = [f"最近一次日服会话 {session['file']}（游戏记录的本地时间）"]
+    for stage, clock, number in session["events"]:
+        lines.append(f"  {clock}  {STAGE_LABELS[stage]}（第 {number} 行）")
+    last = session["events"][-1][0]
+    if last in ("catalog_start", "catalog_done", "downloader"):
+        lines.append("这次会话未记录进入资源文件下载或下载收尾阶段。是否点击取消，日志无法判定。")
+    elif last == "downloading":
+        lines.append("这次会话已进入资源下载，但日志未记录下载收尾。")
+    return lines
+
 
 def _session_records(path, started):
     with path.open("rb") as stream:
@@ -120,7 +176,8 @@ def inspect_updates(jp):
             packages[package] = None
     info = {"status": "unknown", "reason": issue, "last_official_check": last,
             "last_installed_change": change,
-            "client_versions": versions, "local_packages": packages, "pending_packages": []}
+            "client_versions": versions, "local_packages": packages, "pending_packages": [],
+            "hotfix_session": latest_hotfix_session(jp)}
     if issue:
         return info
     if None in versions.values() or len(set(versions.values())) != 1:
@@ -168,7 +225,7 @@ def format_report(info):
     lines = []
     change = info.get("last_installed_change")
     if change:
-        lines.append(f"已发生的游戏内热更：{change['from']} → {change['to']}。"
+        lines.append(f"游戏日志记录的客户端资源版本变化：{change['from']} → {change['to']}。"
                      f"本机游戏日志于 {change['observed_at_local']} 确认了新修订。")
     if info["pending_packages"]:
         lines.append("待更新包：" + "、".join(info["pending_packages"]))
@@ -183,6 +240,10 @@ def format_report(info):
     lines.append("本机整包：" + "，".join(f"{name} {value or '未知'}" for name, value in info["client_versions"].items()))
     lines.append("本机各包：" + "，".join(f"{name} {value if value is not None else '未知'}"
                                           for name, value in info["local_packages"].items()))
+    if info.get("hotfix_session"):
+        lines.extend(hotfix_lines(info["hotfix_session"]))
+    if info["reason"] == "last_result_already_installed":
+        lines.append("清单记录新版应有的文件和校验值。仅凭清单版本，无法确认资源文件已下载齐全。")
     lines.append(("已发现待更新的游戏内资源。" if info["status"] == "update_detected" else "本次启动是否还有热更：未知。")
                  + REASONS[info["reason"]] + " 当前服务器目标需由日服游戏内资源检查确认。")
     return "\n".join(lines)

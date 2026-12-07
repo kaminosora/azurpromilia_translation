@@ -5,9 +5,9 @@ from pathlib import Path
 import zlib
 
 import local_catalog
-from native_install import RESOURCE, copy_atomically, digest, local_path, require, target_digest
+from native_install import RESOURCE, copy_atomically, digest, local_path, require, target_digest, verify_catalog
 from translate import closed_game, crc64xz
-from version_preflight import catalog_hashes, ensure_no_target_downloads, target_partials
+from version_preflight import catalog_hashes, ensure_no_target_downloads, file_stamp, target_partials
 
 
 PACK_RECORDS = r"""
@@ -66,6 +66,8 @@ def current_proofs(jp, names, hashes, *, errors=None, absent_catalogs=None):
             group = groups.setdefault(catalogs[0], {"catalog": str(local_path(jp, catalogs[0])),
                                                     "package": package, "targets": {}})
             group["targets"][Path(name).name] = name
+        elif errors is not None:
+            errors[name] = f"此物理层没有唯一可核验的包清单：{folder}"
     if groups:
         try:
             records = pack_records(groups)
@@ -84,6 +86,8 @@ def current_proofs(jp, names, hashes, *, errors=None, absent_catalogs=None):
                         absent_catalogs[name] = catalog
                 elif record:
                     proofs[name] = ("crc32", int(record["size"]), int(record["crc"]))
+                elif errors is not None:
+                    errors.setdefault(name, f"包清单未返回唯一同名记录：{catalog}")
     return proofs
 
 
@@ -104,6 +108,19 @@ def matches_backup(path, item, proof):
     return matches_official_file(path, proof) and digest(path) == item["original_sha256"]
 
 
+def verify_language_rollover(jp, manifests):
+    required = local_catalog.language_rollover_records(jp, manifests)
+    stamps = {}
+    for name, proof in required.items():
+        path = local_path(jp, name)
+        before = file_stamp(path)
+        require(matches_official_file(path, proof) and file_stamp(path) == before,
+                f"新版文本原件尚未通过当前官方清单核验，或读取期间发生变化：{name}")
+        stamps[name] = before
+    ensure_no_target_downloads(jp, required)
+    return stamps
+
+
 def changed_catalog(catalog, hashes, identity):
     """Retirement needs a newer same-family revision, or republished bytes at that revision."""
     family, revision = catalog[:-len(".bytes")].rsplit("_", 1)
@@ -122,6 +139,74 @@ def changed_catalog(catalog, hashes, identity):
         if old_digest and path in hashes and hashes[path] != old_digest:
             return True
     return False
+
+
+def previous_catalog(receipt, current):
+    """Identify a strictly older catalog whose content was bound to this installation."""
+    family, revision = current.removesuffix(".bytes").rsplit("_", 1)
+    previous = {}
+    for name in receipt["identity"].get("revisions", []):
+        stem = name.rsplit(".", 1)[0]
+        old_family, _, number = stem.rpartition("_")
+        if old_family == family and number.isdigit():
+            previous.setdefault(int(number), set()).add(stem)
+    if not previous or max(previous) >= int(revision) or len(previous[max(previous)]) != 1:
+        return None
+    old = next(iter(previous[max(previous)]))
+    for suffix in (".bytes", ".hash"):
+        key = old + suffix
+        fingerprint = receipt["manifests"].get(key)
+        if fingerprint and receipt["identity"].get("hashes", {}).get(key) == fingerprint:
+            return key, fingerprint
+    return None
+
+
+def retired_backup_proofs(jp, receipt, candidates, absent, errors):
+    """Prove old cache ownership; prefer the saved catalog when the game has retained it."""
+    references = {}
+    old_catalogs = {}
+    eligible = {}
+    for name, current in absent.items():
+        match = RESOURCE.fullmatch(name)
+        if not match["cache"] or candidates[name] is None:
+            errors[name] = f"当前清单已无此文件名，保留现有状态：{current}"
+            continue
+        reference = previous_catalog(receipt, current)
+        if reference is None:
+            errors[name] = f"当前清单已无此文件名，但收据不能证明同层同系列清单已向前更新：{current}"
+            continue
+        key, fingerprint = reference
+        old = key.rsplit(".", 1)[0] + ".bytes"
+        references[name] = old
+        if old not in old_catalogs:
+            old_catalogs[old] = (key, fingerprint)
+    available = {}
+    failures = {}
+    for old, (key, fingerprint) in old_catalogs.items():
+        try:
+            try:
+                source = local_path(jp, old)
+            except FileNotFoundError:
+                continue  # The original backup and old catalog digest are both bound to this receipt.
+            require(digest(local_path(jp, key)) == fingerprint, f"本地旧清单与收据摘要不同：{key}")
+            if key.endswith(".hash"):
+                verify_catalog(jp, old.removesuffix(".bytes"))
+            available[old] = digest(source) if key.endswith(".hash") else fingerprint
+        except (OSError, ValueError) as exc:
+            failures[old] = str(exc)
+    present_names = [name for name, old in references.items() if old in available]
+    original = current_proofs(jp, present_names, available, errors=errors) if present_names else {}
+    for old in available:
+        if target_digest(jp, old) != available[old]:
+            failures[old] = f"核验期间本地旧清单发生变化：{old}"
+    for name, old in references.items():
+        if old in failures:
+            errors[name] = failures[old]
+        elif old in available and name not in original:
+            errors.setdefault(name, f"收据登记的旧清单无法确认原件：{old}")
+        else:
+            eligible[name] = original.get(name)
+    return eligible
 
 
 def check_current_downloads(install, receipt):
@@ -146,7 +231,8 @@ def check_current_downloads(install, receipt):
 
 def recover(install):
     """Caller holds install.lock. Keep the old receipt for status and crash-safe retries."""
-    result = {"action": "targeted_recovery", "files": 0, "restored": [], "still_patched": [], "missing": [], "skipped": []}
+    result = {"action": "targeted_recovery", "files": 0, "restored": [], "restored_retired": [],
+              "retired_catalogs": {}, "still_patched": [], "missing": [], "skipped": []}
     receipt = install.load()
     if not receipt or install.same_version(receipt):
         return result
@@ -157,9 +243,11 @@ def recover(install):
     if not candidates:
         return result
     errors = {}
+    absent = {}
     try:
         evidence = snapshot(install.jp)
-        proofs = current_proofs(install.jp, candidates, evidence, errors=errors)
+        proofs = current_proofs(install.jp, candidates, evidence, errors=errors, absent_catalogs=absent)
+        retired = retired_backup_proofs(install.jp, receipt, candidates, absent, errors)
     except (ValueError, OSError, KeyError) as exc:
         if result["still_patched"]:
             raise
@@ -173,6 +261,13 @@ def recover(install):
             continue
         if candidates[name] is None and target_partials(install.jp, [name]):
             reason = "此文件有未完成的官方下载"
+        elif name in retired:
+            source = install.backup(item)
+            if (source.is_file() and digest(source) == item["original_sha256"]
+                    and (retired[name] is None or matches_official_file(source, retired[name]))):
+                approved[name] = item
+                continue
+            reason = "旧缓存原件的本机备份缺失，或未通过收据及保留的旧清单校验"
         elif name not in proofs:
             reason = errors.get(name, "当前同层官方清单无唯一同名记录")
         elif not matches_backup(install.backup(item), item, proofs[name]):
@@ -194,6 +289,9 @@ def recover(install):
             copy_atomically(install.backup(item), install.jp / name, item["original_sha256"], guard,
                             create_only=candidates[name] is None)
             result["restored"].append(name)
+            if name in retired:
+                result["restored_retired"].append(name)
+                result["retired_catalogs"][name] = absent[name]
         ensure_no_target_downloads(install.jp, approved)
         require(snapshot(install.jp) == evidence, "定点还原结束时官方清单已变化，请重新检查安装状态")
         for name, item in approved.items():

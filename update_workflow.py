@@ -4,6 +4,7 @@ import json
 
 from native_install import NativeInstallation, require
 from translate import Installation, atomic_write, closed_game, exclusive
+from update_diagnostics import describe_changed, describe_recovery, describe_text_downloads, preparation_log
 from version_preflight import target_partials
 
 
@@ -74,30 +75,42 @@ def restore(jp, state):
 
 def prepare_update(jp, state, *, recover=False):
     install = NativeInstallation(jp, state)
-    with exclusive(install.lock):
-        return prepare_locked(install, state, recover=recover)
+    with preparation_log(install) as emit, exclusive(install.lock):
+        return prepare_locked(install, state, recover=recover, emit=emit)
 
 
-def prepare_locked(install, state, *, recover):
+def prepare_locked(install, state, *, recover, emit=print):
     closed_game()
     pending_update(install)
     mark(install, "preparing")
     result = restore_recorded(install, state)
+    if result.get("action") == "version_changed":
+        describe_changed(install, result, emit)
     if recover and result.get("action") == "version_changed" and (result.get("still_patched") or result.get("missing")):
         from targeted_recovery import recover as recover_current_files
         recovery = recover_current_files(install)
+        describe_recovery(recovery, emit)
         result = install.restore()
         result["targeted_recovery"] = recovery
     if result.get("still_patched"):
-        detail = result.get("targeted_recovery", {})
-        if detail:
-            print("定点恢复结果：" + json.dumps(detail, ensure_ascii=False))
-        next_step = ("其余文件请交给日服官方更新或资源修复。" if recover else
-                     "可先执行「意外热更后恢复」，尝试用已通过新版清单核验的本机备份解决。")
-        raise ValueError("以下文件仍为旧补丁。" + next_step + "完成后重新执行「仅准备官方更新」。\n"
+        next_step = ("请查看上面的逐项原因。保留原版备份与下载分片。若提示官方续传，请从原日服启动器完成下载。"
+                     if recover else "请执行「意外热更后恢复」核验本机备份。")
+        raise ValueError("以下文件仍与已登记的汉化摘要一致。" + next_step + "处理后重试「还原并启动查更」。\n"
                          + "\n".join(result["still_patched"]))
+    if result["action"] == "version_changed":
+        emit(f"还原后复核：已无登记的汉化文件残留。旧收据路径仍缺 {len(result.get('missing', []))} 个。")
+        describe_text_downloads(install, emit)
+    elif result["action"] == "no_backup":
+        emit("此安装没有助手登记的补丁。")
+    else:
+        emit(f"本次还原 {result.get('files', 0)} 个文件。")
+    for part in result.get("pending_downloads", []):
+        emit(f"  等待官方续传　{part}")
+    for name in result.get("missing", []):
+        emit(f"  交由官方按当前版本检查的缺件　{name}")
     closed_game()
     mark(install, "ready")
+    emit("可以进入官方更新。请在日服游戏内完成资源检查和所需下载，再退出游戏及托盘启动器并重新汉化。")
     return result
 
 

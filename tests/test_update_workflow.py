@@ -97,3 +97,22 @@ class UpdateWorkflowTests(unittest.TestCase):
         self.assertLess(text.index("部分游戏内热更不刊登公告"), text.index(report))
         self.assertIn("进入游戏完成资源检查", text)
         self.assertIsNone(workflow.pending_update(self.install))
+
+    def test_handoff_log_persists_skip_reason_and_confirmed_retirement(self):
+        targets = ["still-known.r", "old-cache.r"]
+        before = {"action": "version_changed", "still_patched": targets, "missing": []}
+        after = dict(before, still_patched=targets[:1])
+        recovery = {"files": 1, "restored": targets[1:], "restored_retired": targets[1:],
+                    "retired_catalogs": {targets[1]: "new_manifest.bytes"},
+                    "skipped": [{"path": targets[0], "reason": "备份缺失"}]}
+        with patch.object(NativeInstallation, "restore", side_effect=[before, after]), \
+             patch("targeted_recovery.recover", return_value=recovery), redirect_stdout(io.StringIO()), \
+             self.assertRaisesRegex(ValueError, "still-known.r"):
+            workflow.prepare_update(self.jp, self.state, recover=True)
+        record, = (self.install.state / "logs").glob("prepare-*.txt")
+        log = record.read_text(encoding="utf-8")
+        for detail in ("旧缓存原路径撤销", "old-cache.r", "new_manifest.bytes",
+                       "still-known.r", "备份缺失", "查更交接中止"):
+            self.assertIn(detail, log)
+        self.assertNotIn("可以进入官方更新", log)
+        self.assertEqual(workflow.pending_update(self.install), "preparing")
