@@ -196,6 +196,50 @@ def check_plan_version(actual, declared):
     check_latest(actual["revisions"], declared)
 
 
+def verified_catalog_cleanup(jp, previous, current, declared):
+    """Recognize cleanup of complete, unused older catalogs after identity verified current pairs."""
+    if set(previous) != {"revisions", "hashes"}:
+        return {}
+    old_revisions, current_revisions = previous["revisions"], current["revisions"]
+    if (not isinstance(old_revisions, list) or not isinstance(previous["hashes"], dict) or
+            not all(isinstance(name, str) and MANIFEST.fullmatch(name) for name in old_revisions)):
+        return {}
+    removed = set(old_revisions) - set(current_revisions)
+    if not removed or removed.intersection(declared) or [n for n in old_revisions if n not in removed] != current_revisions:
+        return {}
+    old_hashes = {name: value for name, value in previous["hashes"].items() if name not in removed}
+    if old_hashes != current["hashes"] or any(old_hashes.get(name) != value for name, value in declared.items()):
+        return {}
+    suffixes = (".bytes", ".hash", ".version")
+    retired = {name.rsplit(".", 1)[0] for name in removed}
+    if any(not name.endswith(suffixes) for name in removed):
+        return {}
+    replacements = {}
+    for stem in sorted(retired):
+        if not {stem + ".bytes", stem + ".hash"} <= removed or any(os.path.lexists(jp / (stem + ext)) for ext in suffixes):
+            return {}
+        family, _, revision = stem.rpartition("_")
+        if not revision.isascii() or not revision.isdecimal():
+            return {}
+        candidates = {}
+        for name in current_revisions:
+            selected = name.rsplit(".", 1)[0]
+            other_family, _, other_revision = selected.rpartition("_")
+            if other_family == family and other_revision.isascii() and other_revision.isdecimal():
+                candidates.setdefault(int(other_revision), set()).add(selected)
+        latest = max(candidates, default=-1)
+        if latest <= int(revision) or len(candidates[latest]) != 1:
+            return {}
+        selected, = candidates[latest]
+        pair = {selected + ".bytes", selected + ".hash"}
+        # identity() verifies each declared pair by reading its bytes and comparing
+        # to its official MD5, then checking the receipt's version-file digests.
+        if not pair.issubset(current_revisions) or not pair.intersection(declared):
+            return {}
+        replacements[stem] = selected
+    return replacements
+
+
 def copy_atomically(source, destination, expected, guard=None, *, create_only=False):
     destination.parent.mkdir(parents=True, exist_ok=True)
     handle, tempname = tempfile.mkstemp(prefix=".azp-native-", suffix=".tmp", dir=destination.parent)
@@ -273,11 +317,19 @@ class NativeInstallation:
                 "补丁计划以外的文本原件核验记录无效")
         return r
 
-    def same_version(self, receipt):
+    def version_match(self, receipt):
         try:
-            return identity(self.jp, receipt["entries"], receipt["manifests"]) == receipt["identity"]
+            declared = receipt["manifests"]
+            current = identity(self.jp, receipt["entries"], declared)
+            if current == receipt["identity"]:
+                return True, {}
+            cleanup = verified_catalog_cleanup(self.jp, receipt["identity"], current, declared)
+            return bool(cleanup), cleanup
         except (FileNotFoundError, CatalogChanged):
-            return False
+            return False, {}
+
+    def same_version(self, receipt):
+        return self.version_match(receipt)[0]
 
     def inspect_files(self, receipt, *, backups):
         files = []
@@ -312,7 +364,8 @@ class NativeInstallation:
         counts = {}
         for item in files:
             counts[item["status"]] = counts.get(item["status"], 0) + 1
-        return {"phase": receipt["phase"], "mode": receipt.get("mode"), "same_version": self.same_version(receipt),
+        same, cleanup = self.version_match(receipt)
+        return {"phase": receipt["phase"], "mode": receipt.get("mode"), "same_version": same, "catalog_cleanup": cleanup,
                 "pack_policy": receipt.get("pack_policy"), "versions": receipt.get("versions"),
                 "files": files, "counts": counts}
 
@@ -404,7 +457,8 @@ class NativeInstallation:
                 read_incidents(self.jp, self.state)
             except (ValueError, OSError) as exc:
                 print(f"本机加载故障记录暂不可用，继续核对原件备份：{exc}", flush=True)
-        if not self.same_version(r):
+        same, cleanup = self.version_match(r)
+        if not same:
             files = self.inspect_files(r, backups=False)
             remaining = [f["path"] for f in files if f["status"] in ("patched", "previous_patch")]
             changed = [f["path"] for f in files if f["status"] == "unknown"]
@@ -413,6 +467,7 @@ class NativeInstallation:
                     "updated_or_unknown": changed, "missing": absent,
                     "message": "资源清单已变更。若仍有旧补丁，可使用「意外热更后恢复」按新版清单核对本机备份。"}
         sources = {}
+        evidence = {"catalog_cleanup": cleanup} if cleanup else {}
         pending = []
         missing = set()
         downloads = download_snapshot(self.jp, r["entries"])
@@ -468,13 +523,13 @@ class NativeInstallation:
             check_downloads()
             r.update(phase="awaiting_download", previous={})
             self.journal(r)
-            return {"action": "official_download_pending", "files": len(pending),
+            return {"action": "official_download_pending", "files": len(pending), **evidence,
                     "pending_downloads": sorted({path for parts in downloads.values() for path in parts}),
                     "missing": sorted(missing.intersection(deferred))}
         r.update(phase="restored", previous={})
         r.pop("download_targets", None)
         self.journal(r)
-        return {"action": "restored" if pending else "official", "files": len(pending)}
+        return {"action": "restored" if pending else "official", "files": len(pending), **evidence}
 
     def apply(self, stage, *, pack_policy=None):
         from pack_policy import assess, checked_policy, checked_stage_segments

@@ -44,6 +44,11 @@ def print_download_handoff(result):
     print("请从日服官方启动器进入游戏，让资源检查和下载完成，再退出游戏和托盘启动器。")
 
 
+def describe_catalog_cleanup(result, emit=print):
+    for old, current in result.get("catalog_cleanup", {}).items():
+        emit(f"历史清单已成对清理　{old}（.bytes / .hash）。当前清单 {current} 的内容与官方校验及安装收据一致。")
+
+
 def ensure_install_allowed(install, finish_update):
     phase = pending_update(install)
     if phase == "preparing":
@@ -84,6 +89,7 @@ def prepare_locked(install, state, *, recover, emit=print):
     pending_update(install)
     mark(install, "preparing")
     result = restore_recorded(install, state)
+    describe_catalog_cleanup(result, emit)
     if result.get("action") == "version_changed":
         describe_changed(install, result, emit)
     if recover and result.get("action") == "version_changed" and (result.get("still_patched") or result.get("missing")):
@@ -143,6 +149,7 @@ def show_status(jp, state):
         from paths_config import PACK_POLICY_NAMES
         print("安装记录的资源包处理：" + PACK_POLICY_NAMES.get(status.get("pack_policy"), "早期版本未记录"))
     print("版本清单：" + ("符合操作记录" if status["same_version"] else "已变化或不完整，定点还原需核验当前清单"))
+    describe_catalog_cleanup(status)
     labels = {"patched": "汉化", "original": "原版", "previous_patch": "上一份汉化", "missing": "缺失",
               "unknown": "不同版本或其他修改"}
     for row in status["files"]:

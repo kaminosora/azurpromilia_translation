@@ -44,6 +44,15 @@ class NativeTransactionTests(unittest.TestCase):
         self.manifest.with_suffix(".bytes").write_bytes(catalog)
         self.manifest.write_text(hashlib.md5(catalog).hexdigest(), encoding="ascii")
 
+    def archived_catalog(self, *, marker=True):
+        stem = self.manifest.with_name("0release_raw_base_package_0")
+        old = b"old official catalog"
+        stem.with_suffix(".bytes").write_bytes(old)
+        stem.with_suffix(".hash").write_text(hashlib.md5(old).hexdigest(), encoding="ascii")
+        if marker:
+            stem.with_suffix(".version").write_text("0", encoding="ascii")
+        return stem
+
     def installation(self):
         return native.NativeInstallation(self.jp, self.state)
 
@@ -112,6 +121,74 @@ class NativeTransactionTests(unittest.TestCase):
         self.check(self.contents)
         self.assertEqual(self.restore()["action"], "restored")
         self.check(self.originals)
+
+    def test_complete_retirement_of_unused_pair_keeps_existing_receipt_restorable(self):
+        import update_workflow
+        old = self.archived_catalog(marker=False)
+        self.install()
+        view = self.installation()
+        receipt = view.load()
+        self.assertTrue(view.same_version(receipt))
+        old.with_suffix(".bytes").unlink()
+        old.with_suffix(".hash").unlink()
+        self.assertTrue(view.same_version(receipt))
+        replacements = {old.relative_to(self.jp).as_posix(): self.manifest.relative_to(self.jp).with_suffix("").as_posix()}
+        self.assertEqual(view.inspect()["catalog_cleanup"], replacements)
+        lines = []
+        with patch.object(update_workflow, "closed_game"):
+            result = update_workflow.prepare_locked(view, self.state, recover=False, emit=lines.append)
+        self.assertEqual(result["action"], "restored")
+        self.assertEqual(result["catalog_cleanup"], replacements)
+        self.assertTrue(any(old.name in line and self.manifest.stem in line and "成对清理" in line for line in lines))
+        self.check(self.originals)
+
+    def test_retirement_must_be_complete_and_preserve_every_current_digest_and_revision(self):
+        old = self.archived_catalog()
+        self.install()
+        view = self.installation()
+        receipt = view.load()
+        old.with_suffix(".bytes").unlink()
+        self.assertFalse(view.same_version(receipt))
+        old.with_suffix(".hash").unlink()
+        self.assertFalse(view.same_version(receipt))  # dangling .version
+        old.with_suffix(".version").unlink()
+        self.assertTrue(view.same_version(receipt))
+        # A directory in place of a supposedly removed catalog is not a retirement.
+        old.with_suffix(".hash").mkdir()
+        self.assertFalse(view.same_version(receipt))
+        old.with_suffix(".hash").rmdir()
+        current = self.manifest
+        self.publish_catalog(2)
+        self.assertFalse(view.same_version(receipt))
+        self.manifest.with_suffix(".bytes").unlink()
+        self.assertFalse(view.same_version(receipt))
+        self.manifest.unlink()
+        self.assertTrue(view.same_version(receipt))
+        current.with_suffix(".bytes").write_bytes(b"replacement")
+        self.assertFalse(view.same_version(receipt))
+        current.write_text(hashlib.md5(b"replacement").hexdigest(), encoding="ascii")
+        self.assertFalse(view.same_version(receipt))
+        current.unlink()
+        self.assertFalse(view.same_version(receipt))
+        self.check(self.contents)
+
+    def test_old_pair_cannot_mask_a_download_or_a_missing_declared_catalog(self):
+        old = self.archived_catalog(marker=False)
+        self.install()
+        view = self.installation()
+        receipt = view.load()
+        old.with_suffix(".bytes").unlink()
+        old.with_suffix(".hash").unlink()
+        fragment = self.jp / ".res/raw_base_package/TempFiles/abc.r.part"
+        fragment.parent.mkdir(parents=True)
+        fragment.write_bytes(b"official download in progress")
+        with self.assertRaisesRegex(ValueError, "热更下载"):
+            self.install()
+        self.check(self.contents)
+        self.assertEqual(fragment.read_bytes(), b"official download in progress")
+        used = old.with_suffix(".hash").relative_to(self.jp).as_posix()
+        receipt["manifests"][used] = receipt["identity"]["hashes"][used]
+        self.assertFalse(view.same_version(receipt))
 
     def test_unmarked_plan_can_only_be_restored(self):
         self.install()
