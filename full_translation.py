@@ -27,7 +27,23 @@ MODULES = ("full_translation.py", "gameplay.py", "gametables.py", "local_catalog
            "startup.py", "ui_assets.py", "text_format.py", "static_ui.py", "static_ui.ps1", "graphics_media.py",
            "graphics_textures.py", "graphics_reviewed.py", "graphics_prefabs.py", "graphics_atlases.py",
            "game_fonts.py", "translate.py", "extra_words.py", "reviewed_equivalents.py", "graphics_fitted_titles.py",
-           "coverage_report.py", "graphics_atlas_fit.py", "version_preflight.py")
+           "coverage_report.py", "graphics_atlas_fit.py", "version_preflight.py",
+           "prefab_text_sources.py", "prefab_text_sources.ps1")
+
+
+def ui_pack_inventory(root):
+    # Optional UI packs can arrive after the manifest. Names stay stable when
+    # this tool reversibly changes a registered file's contents.
+    layers = []
+    for relative in ("StreamingAssets/.res/default_package", ".res/default_package/BundleFiles"):
+        try:
+            with os.scandir(root / relative) as entries:
+                names = sorted(entry.name.casefold() for entry in entries
+                               if entry.name.lower().endswith(".r") and entry.is_file(follow_symlinks=False))
+        except FileNotFoundError:
+            names = []
+        layers.append(sha("\0".join(names).encode("utf-8")))
+    return layers
 
 
 def fingerprint(regions, mode="cautious"):
@@ -49,7 +65,8 @@ def fingerprint(regions, mode="cautious"):
     tree = ast.parse((PROJECT / "full_translation.py").read_bytes())
     tree.body = [node for node in tree.body if not (isinstance(node, ast.FunctionDef) and node.name in ("main", "describe"))]
     engine["full_translation.py"] = sha(ast.dump(tree).encode())
-    encoded = json.dumps([engine, inputs, mode], sort_keys=True).encode()
+    ui_packs = {region: ui_pack_inventory(root) for region, root in regions.items()}
+    encoded = json.dumps([engine, inputs, mode, ui_packs], sort_keys=True).encode()
     return hashlib.sha256(encoded).hexdigest(), inputs
 
 
@@ -78,6 +95,7 @@ def runtime_retained_packs(jp):
 
 
 def build_stage(regions, destination, temp, inputs, mode="cautious"):
+    from prefab_text_sources import read_prefab_sources
     from static_ui import build_static_ui
     from graphics_media import build_story_videos
     from graphics_textures import build_textures
@@ -144,14 +162,16 @@ def build_stage(regions, destination, temp, inputs, mode="cautious"):
     report["atlas_fit_selection"] = {}
     retained_packs = runtime_retained_packs(jp)
     producers = (("static_ui", lambda: build_static_ui(jp, cn, files, font_chars=font_chars,
-                                                      table_translations=table_translations, retained_packs=retained_packs)),
+                                                      table_translations=table_translations, retained_packs=retained_packs,
+                                                      prefab_reader=read_prefab_sources)),
                  ("textures", lambda: build_textures(jp, cn, files, report=report["texture_selection"],
                                                     retained_packs=retained_packs)),
-                 ("prefabs", lambda: build_prefabs(jp, cn, files, report["prefab_selection"])),
+                 ("prefabs", lambda: build_prefabs(jp, cn, files, report["prefab_selection"],
+                                                  retained_packs=retained_packs)),
                  ("atlases", lambda: build_atlases(jp, cn, files, report=report["atlas_selection"],
                                                    atlas_paths=report["texture_selection"]["atlas_paths"])),
                  ("atlas_fit", lambda: build_atlas_fit(jp, cn, files, previous=report["atlases"],
-                                                       report=report["atlas_fit_selection"])),
+                                                       report=report["atlas_fit_selection"], retained_packs=retained_packs)),
                  ("fonts", lambda: build_fonts(jp, cn, temp, files, font_chars)),
                  ("media", lambda: build_story_videos(jp, cn, temp, files, report=report["media_selection"])))
     by_path = {entry["path"]: entry for entry in entries}

@@ -229,7 +229,7 @@ def _read_values(segment, kind, keys):
 
 
 def staged_ui_values(stage, report, plan):
-    """Recover retained text only from the local plan's verified staged files."""
+    """Read reported keys back from the local plan's verified staged files."""
     from local_catalog import CACHE, DLL_HASH, digest
     # Rendering a copied or archived report must never fetch the native reader.
     dll = CACHE / "AzurPromiliaJP2TC.dll"
@@ -237,6 +237,9 @@ def staged_ui_values(stage, report, plan):
         return {}
     staged = (stage / "files").resolve()
     hashes = {entry["path"]: entry["patched_sha256"] for entry in plan.get("entries", [])}
+    compare_builtin = {row["key"] for part in report["static_ui"] for kept in part.get("preserved", [])
+                       if kept["layer"] == "active" and kept["kind"] == "static"
+                       for row in kept.get("available_text", [])}
     values = {}
     for part in report["static_ui"]:
         relative = part.get("relative_path", "")
@@ -253,7 +256,9 @@ def staged_ui_values(stage, report, plan):
                     continue
                 length = stream.tell()
                 for edit in part["edits"]:
-                    keys = tuple(edit["stats"].get("untranslated", []))
+                    keys = set(edit["stats"].get("untranslated", []))
+                    if edit["layer"] == "builtin" and edit["kind"] == "static":
+                        keys.update(compare_builtin)
                     if not keys or edit["kind"] not in ("static", "startup"):
                         continue
                     offset, size = edit["segment"]
@@ -262,7 +267,7 @@ def staged_ui_values(stage, report, plan):
                     stream.seek(offset)
                     segment = stream.read(size)
                     if len(segment) == size:
-                        result = _read_values(segment, edit["kind"], keys)
+                        result = _read_values(segment, edit["kind"], tuple(sorted(keys)))
                         values.update({(edit["layer"], edit["kind"], key): text for key, text in result.items()})
         except (OSError, ValueError, KeyError):
             # Optional decoder unavailable or the cached format is unsupported.
@@ -283,10 +288,20 @@ def resource_rows(report, versions=None, ui_values=None):
             add(kind, part["relative_path"], part["skipped"], kept["layer"])
             for row in kept.get("available_text", []):
                 detail = f"保留的日文　{row['jp']}\n可匹配的中文（未写入此层）　{row['cn']}"
+                if row.get("prefab"):
+                    detail += "\n同键控件中的中文来源　" + row["prefab"]
+                if kept["layer"] == "active" and kept["kind"] == "static":
+                    builtin = (ui_values or {}).get(("builtin", "static", row["key"]))
+                    if builtin is not None:
+                        detail += "\n内置层补丁同键回读　" + (builtin or "（空白）")
                 add("固定文案对照", row["key"], detail, kept["layer"])
             if kept.get("available_text_warning"):
                 add(kind, part["relative_path"], kept["available_text_warning"], kept["layer"])
         for edit in part["edits"]:
+            for key, asset in edit["stats"].get("prefab_sources", {}).items():
+                add("控件来源文案", key, "从控件同键的原文生成并写入本层：" + asset, edit["layer"])
+            for key in edit["stats"].get("additional_keys_over_capacity", []):
+                add("固定文案容量", key, "包含新增控件文案时，压缩段超过当前清单长度。本次使用之前可容纳的内容。", edit["layer"])
             for key in edit["stats"].get("untranslated", []):
                 kind = "静态界面" if edit["kind"] == "static" else "更新提示"
                 value = (ui_values or {}).get((edit["layer"], edit["kind"], key))

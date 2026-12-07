@@ -56,24 +56,53 @@ class Region:
                 math.ceil((x+w+padding) / 4), math.ceil((y+h+padding) / 4))
 
 
-def _atlas(nodes, folder, node, name):
-    data = node.read_bytes()
-    _, objects = serialized_objects(data)
-    _require(sorted(o[0] for o in objects) == [28, 142, 687078895], "不支持多纹理或额外对象的图集")
-    streams = [n for n in nodes if n["flags"] == 0 and n["name"].endswith(".resS")]
-    _require(len(nodes) == 2 and len(streams) == 1, "图集没有独立且唯一的像素流")
-    stream = streams[0]
-    tex = next(o for o in objects if o[0] == 28)
-    texture_id = struct.unpack_from("<q", data, tex[1])[0]
+@dataclass(frozen=True)
+class TexturePage:
+    path: Path
+    offset: int
+    length: int
+
+    def read_bytes(self):
+        with self.path.open("rb") as stream:
+            stream.seek(self.offset)
+            data = stream.read(self.length)
+        _require(len(data) == self.length, "图集纹理页数据不完整")
+        return data
+
+    def write_bytes(self, data):
+        _require(len(data) == self.length, "图集纹理页大小发生变化")
+        with self.path.open("r+b") as stream:
+            stream.seek(self.offset)
+            _require(stream.write(data) == self.length, "图集纹理页未完整写入")
+
+
+def _texture_page(data, tex, stream, folder):
     end = tex[2] + tex[3]
     _, pos = _string(data, tex[2], end)
     _require(pos + 112 <= end, "纹理描述不完整")
     w, h, size, _, fmt, mips = struct.unpack_from("<6I", data, pos + 8)
     off, n = struct.unpack_from("<QI", data, pos + 96)
     filename, pos = _string(data, pos + 108, end)
-    _require(pos == end and off == 0 and fmt == 12 and mips == 1 and w > 0 and h > 0 and
-             w % 4 == h % 4 == 0 and w * h == size == n == stream["length"] and
-             filename.rsplit("/", 1)[-1] == stream["name"], "仅支持单层、完整的 BC3 图集像素流")
+    _require(pos == end and fmt == 12 and mips == 1 and w > 0 and h > 0 and
+             w % 4 == h % 4 == 0 and w * h == size == n and off + n <= stream["length"] and
+             filename.rsplit("/", 1)[-1] == stream["name"], "仅支持单层、完整的 BC3 图集纹理页")
+    return w, h, TexturePage(folder / f"{stream['index']}.node", off, n)
+
+
+def _atlas(nodes, folder, node, name, *, page_labels=()):
+    data = node.read_bytes()
+    _, objects = serialized_objects(data)
+    textures = [o for o in objects if o[0] == 28]
+    _require(textures and sorted(o[0] for o in objects if o[0] != 28) == [142, 687078895] and
+             (len(textures) == 1 or page_labels), "不支持多纹理或额外对象的图集")
+    streams = [n for n in nodes if n["flags"] == 0 and n["name"].endswith(".resS")]
+    _require(len(nodes) == 2 and len(streams) == 1, "图集没有独立且唯一的像素流")
+    stream = streams[0]
+    pages = {struct.unpack_from("<q", data, tex[1])[0]: _texture_page(data, tex, stream, folder) for tex in textures}
+    _require(len(pages) == len(textures), "图集纹理对象 ID 重复")
+    ranges = sorted((p.offset, p.offset + p.length) for _, _, p in pages.values())
+    _require(ranges[0][0] == 0 and ranges[-1][1] == stream["length"]
+             and all(a[1] == b[0] for a, b in zip(ranges, ranges[1:])), "图集各纹理页有重叠或空隙")
     atlas = next(o for o in objects if o[0] == 687078895)
     end = atlas[2] + atlas[3]
     logical, pos = _string(data, atlas[2], end)
@@ -94,6 +123,7 @@ def _atlas(nodes, folder, node, name):
     _require(struct.unpack_from("<I", data, pos)[0] == count, "渲染表与名称数量不一致")
     pos += 4
     regions = []
+    owners = []
     keys = set()
     for _ in names:
         key = data[pos:pos+24]
@@ -104,16 +134,27 @@ def _atlas(nodes, folder, node, name):
         uv = struct.unpack_from("<4f", data, pos + 80)
         scale, flags, secondary = struct.unpack_from("<fII", data, pos + 96)
         x, y, rw, rh = rect
-        _require(key not in keys and refs == (0, texture_id, 0, 0) and secondary == 0,
+        texture_id = refs[1]
+        _require(key not in keys and texture_id in pages and refs == (0, texture_id, 0, 0) and secondary == 0,
                  "存在重复渲染键、分离透明纹理或辅助纹理")
+        w, h, _ = pages[texture_id]
         _require(all(math.isfinite(v) for v in (*rect, *offset, *atlas_offset, *uv, scale)) and
                  0 <= x <= x+rw <= w+.001 and 0 <= y <= y+rh <= h+.001, "精灵范围超出像素流")
         keys.add(key)
+        owners.append(texture_id)
         regions.append(Region(rect, offset, atlas_offset, uv, scale, flags, key, pos))
         pos += 108
     _, pos = _string(data, pos, end)
     _require(pos+4 == end and data[pos:end] == bytes(4), "暂不支持变体图集")
-    return names, regions, w, h, folder / f"{stream['index']}.node"
+    if len(pages) == 1:
+        w, h, page = next(iter(pages.values()))
+        return names, regions, w, h, page.path
+    _require(all(names.count(label) == 1 for label in page_labels), "图集无法唯一定位目标精灵")
+    chosen = {owners[names.index(label)] for label in page_labels}
+    _require(len(chosen) == 1, "这组精灵分布在不同纹理页")
+    owner, = chosen
+    same_page = [i for i, texture_id in enumerate(owners) if texture_id == owner]
+    return [names[i] for i in same_page], [regions[i] for i in same_page], *pages[owner]
 
 
 def _intersects(left, right):

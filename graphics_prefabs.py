@@ -5,10 +5,51 @@ from pathlib import Path
 import struct
 import tempfile
 
-from graphics_textures import JP_ROOT, UnsupportedArtwork, _locate, _need
+from graphics_reviewed import STANDALONE
+from graphics_textures import JP_ROOT, NUMBERED_TITLES, SUFFIXES, UnsupportedArtwork, _locate, _need
 from startup import serialized_objects
-from static_ui import _checked, _repack, _string, _unpack
+from static_ui import SegmentCapacityError, _checked, _repack, _string, _unpack
 from translate import atomic_write, sha
+
+
+SUNSET_LOGO = "Prefab/UI/ActivitySunSet/tex_game_events_langstring_word_logo.png"
+SUNSET_SOURCE = "UI/Texture/ActiveSunSet/tex_game_events_langstring_word_logo.png"
+# The official embedded copy uses an RGBA crop of the JP standalone BC3 title.
+# These fingerprints cover dimensions, format, mip count and pixels of all three images.
+REVIEWED_COPIES = {(SUNSET_LOGO, SUNSET_SOURCE): (
+    "9e32ad79b05d489f9abbe349d2c9d3c13c66d21827e50808d4ce9a0748ff6796",
+    "47a62be65d24189a6884b4ada377f26ebc7788481514cda97997f87a0b7fa81f",
+    "b55766b89289c6f158db80aa4910fd422d7aa537a2d5c66bcf370cdc2a823e6f",
+)}
+
+
+def prefab_copy_sources(catalog):
+    """Find embedded copies of translatable fixed artwork; ambiguous basenames cannot qualify."""
+    standalone = defaultdict(list)
+    for key in catalog:
+        if key.startswith("UI/Texture/") and key.endswith(".png"):
+            standalone[Path(key).name].append(key)
+    copies = {}
+    for key in sorted(catalog):
+        if not key.startswith("Prefab/UI/") or not key.endswith(".png"):
+            continue
+        matches = standalone[Path(key).name]
+        if len(matches) != 1:
+            continue
+        (source,) = matches
+        if "/MainBanner/" not in source and (source in STANDALONE or source in SUFFIXES or NUMBERED_TITLES.fullmatch(source)):
+            copies[key] = source
+    return copies
+
+
+def texture_fingerprint(data, header, pixels):
+    return sha(data[header+8:header+32] + pixels)
+
+
+def verified_copy(logical, reference, embedded_image, standalone_image, donor_image):
+    if embedded_image == standalone_image:
+        return True
+    return (embedded_image, standalone_image, donor_image) == REVIEWED_COPIES.get((logical, reference))
 
 
 def artwork_groups():
@@ -30,7 +71,9 @@ def artwork_groups():
             name = f"tex_vx_scenario_{word}{tail}.png"
             effects["Prefab/UI/pageActivityScenarioMain/" + name] = f"Assets/Arts/UI_FX/Activity/{variant}/Main/Tex/{name}"
     upgrade = "tex_vx_herofavor_word_upgrade.png"
-    return [labels, titles, effects, {"Prefab/UI/pageHeroGiveGift/" + upgrade: "Assets/Arts/UI_FX/HeroGiveGift/Tex/" + upgrade}]
+    return [labels, titles, effects,
+            {"Prefab/UI/pageHeroGiveGift/" + upgrade: "Assets/Arts/UI_FX/HeroGiveGift/Tex/" + upgrade},
+            {SUNSET_LOGO: "Assets/ResourcesAssets/" + SUNSET_SOURCE}]
 
 
 def texture(data, objects, stream_name, stream, name):
@@ -55,13 +98,21 @@ def texture(data, objects, stream_name, stream, name):
 
 
 def unpacked(item, folder):
-    nodes, serialized = _unpack(item, folder, lambda x: x)
+    try:
+        nodes, serialized = _unpack(item, folder, lambda x: x)
+    except ValueError as exc:
+        if str(exc) == "资源包内的 Unity 序列化节点不唯一":
+            raise UnsupportedArtwork(str(exc)) from exc
+        raise
     streams = [n for n in nodes if n["name"].endswith(".resS")]
     _need(len(streams) == 1, "预制体的像素流不唯一")
     stream = streams[0]
     pixels = folder / f"{stream['index']}.node"
     data = serialized.read_bytes()
-    base, objects = serialized_objects(data)
+    try:
+        base, objects = serialized_objects(data)
+    except ValueError as exc:
+        raise UnsupportedArtwork(f"预制体序列化布局无法核实：{exc}") from exc
     return nodes, serialized, pixels, stream["name"], data, base, objects
 
 
@@ -106,7 +157,7 @@ def full_rect(obj, pos, tid, target_size, source_size):
     return result
 
 
-def replace_targets(item, pairs, folder, donors):
+def replace_targets(item, pairs, folder, donors, *, references=None):
     nodes, file, pixels, owner, original, _, objects = unpacked(item, folder)
     data = bytearray(original)
     stream = bytearray(pixels.read_bytes())
@@ -135,6 +186,14 @@ def replace_targets(item, pairs, folder, donors):
         h, tid, w, ht, offset, length = jp
         ch, _, cw, cheight, coff, clen = cn
         source = cstream[coff:coff+clen]
+        if references and logical in references:
+            reference, fingerprint = references[logical]
+            original_digest = texture_fingerprint(original, h, original_stream[offset:offset+length])
+            _need(sorted(obj[0] for obj in cobjs) == [28, 142, 213], "国服对照图不是独立单精灵纹理")
+            source_digest = texture_fingerprint(cdata, ch, source)
+            _need(verified_copy(logical, reference, original_digest, fingerprint, source_digest),
+                  "预制体图层与日服独立图的像素或纹理属性不一致，当前三份原图未经核实")
+            _need(original_digest != source_digest, "预制体内已使用相同的纹理内容")
         if name.endswith("_00") and name.startswith("fx_ui_Nday_CN_Words_"):
             alias = texture(original, objects, owner, original_stream, Path(src).stem)
             _, _, aw, ah, aoff, alen = alias
@@ -178,31 +237,59 @@ def replace_targets(item, pairs, folder, donors):
     return _repack(folder, nodes, item["slot"])
 
 
-def build_prefabs(jp, cn, stage_files, report):
-    groups = artwork_groups()
-    wanted = {k for g in groups for k in g}
-    source_names = {v for g in groups for v in g.values()}
+def build_prefabs(jp, cn, stage_files, report, *, retained_packs=None):
+    configured = artwork_groups()
+    wanted = {k for g in configured for k in g}
+    prefix = "Assets/ResourcesAssets/"
+    retained_packs = retained_packs or {}
     edits = {}
     outcomes = {}
     with tempfile.TemporaryDirectory(prefix="azp-prefabs-") as tmp:
         root = Path(tmp)
         for layer in ("active", "builtin"):
-            dests = _locate(jp, JP_ROOT, layer, lambda p:p, suffixes=sorted(wanted))
+            catalog = set()
+            dests = _locate(jp, JP_ROOT, layer, lambda p:p, catalog=catalog)
+            copies = prefab_copy_sources(catalog)
+            discovered = defaultdict(dict)
+            for name, ref in copies.items():
+                if name not in wanted and name in dests:
+                    d = dests[name]
+                    discovered[d["path"], d["offset"], d["slot"]][name] = prefix + ref
+            groups = [*configured, *discovered.values()]
+            source_names = {v for g in groups for v in g.values()}
             sources = _locate(cn, "", layer, lambda p:p, suffixes=sorted(source_names))
+            missing = sorted({ref for ref in copies.values() if prefix + ref in source_names and prefix + ref not in sources})
+            if missing:
+                localized = _locate(cn, "Assets/ResourcesLang/chs/", layer, Path, suffixes=missing)
+                sources.update({prefix + ref: item for ref, item in localized.items()})
             for group_id, group in enumerate(groups):
                 if not group.keys() & dests.keys():
                     continue
                 paths = list(group)
+                physical = [Path(dests[k]["path"]).relative_to(jp).as_posix() for k in group if k in dests]
+                protected = next((name for name in physical if name in retained_packs), None)
+                if protected:
+                    outcomes[layer, group_id] = (paths, f"同组目标位于保留的日服资源包：{protected}")
+                    continue
                 if not group.keys() <= dests.keys() or not set(group.values()) <= sources.keys():
                     outcomes[layer, group_id] = (paths, "缺少同组日服或国服组件")
                     continue
                 by_slot = defaultdict(list)
                 cache = {}
                 donors = {}
+                references = {}
                 changes = {}
                 try:
                     for k, v in group.items():
                         d, s = dests[k], sources[v]
+                        if k == SUNSET_LOGO or k not in wanted:
+                            ref = copies.get(k)
+                            _need(ref in dests, "缺少唯一的同名日服独立对照图")
+                            _, _, pixels, owner, data, _, objs = unpacked(dests[ref], root / f"{layer}-{group_id}-ref-{len(references)}")
+                            _need(sorted(o[0] for o in objs) == [28, 142, 213], "日服对照图不是独立单精灵纹理")
+                            stream = pixels.read_bytes()
+                            h, _, _, _, at, size = texture(data, objs, owner, stream, Path(ref).stem)
+                            references[k] = ref, texture_fingerprint(data, h, stream[at:at+size])
                         address = d["path"], d["offset"], d["slot"]
                         by_slot[address].append((k, v))
                         ck = s["path"], s["offset"]
@@ -212,19 +299,15 @@ def build_prefabs(jp, cn, stage_files, report):
                         donors[v] = cache[ck]
                     for idx, (addr, pairs) in enumerate(by_slot.items()):
                         target = dests[pairs[0][0]]
-                        segment = replace_targets(target, pairs, root / f"{layer}-{group_id}-jp-{idx}", donors)
+                        segment = replace_targets(target, pairs, root / f"{layer}-{group_id}-jp-{idx}", donors,
+                                                  references=references)
                         if addr in edits:
                             _, previous, names = edits[addr]
                             _need(previous == segment and set(names) == {k for k, _ in pairs},
                                   "两层共用同一资源段，但对应内容不同，已保留优先的热更层")
                             continue
                         changes[addr] = (target, segment, [name for name, _ in pairs])
-                except (UnsupportedArtwork, struct.error) as exc:
-                    outcomes[layer, group_id] = (paths, str(exc))
-                    continue
-                except ValueError as exc:
-                    if "超过清单为该资源预留的空间" not in str(exc):
-                        raise
+                except (UnsupportedArtwork, struct.error, SegmentCapacityError) as exc:
                     outcomes[layer, group_id] = (paths, str(exc))
                     continue
                 edits.update(changes)

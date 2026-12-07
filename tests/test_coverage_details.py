@@ -56,6 +56,10 @@ class CoverageDetailsTest(unittest.TestCase):
         self.assertIn(jp, rows['625FB26B']['detail'])
         self.assertIn(cn, rows['625FB26B']['detail'])
         self.assertIn('未写入此层', rows['625FB26B']['detail'])
+        self.assertNotIn('同键回读', rows['625FB26B']['detail'])
+        observed = resource_rows(report, ui_values={("builtin", "static", "625FB26B"): "旧版用词"})
+        detail = next(r['detail'] for r in observed if r['key'] == "625FB26B")
+        self.assertIn('内置层补丁同键回读　旧版用词', detail)
         self.assertIn('内置层', rows['start.png']['detail'])
         self.assertIn('1 个路径仅内置层', picture_coverage(pics))
         del kept['available_text']
@@ -184,3 +188,21 @@ class CoverageDetailsTest(unittest.TestCase):
                 (files / "pack").write_bytes(b"other")
                 self.assertFalse(staged_ui_values(stage, report, plan))
                 decode.assert_called_once()
+
+    def test_reads_protected_layer_keys_even_when_builtin_has_no_untranslated_rows(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stage = Path(temp)
+            (stage / "files").mkdir()
+            blob = b"data"
+            (stage / "files/builtin.r").write_bytes(blob)
+            (stage / "AzurPromiliaJP2TC.dll").write_bytes(b"reader")
+            report = {"static_ui": [
+                {"relative_path": "hot.r", "edits": [], "preserved": [
+                    {"kind": "static", "layer": "active", "available_text": [{"key": "AB01"}]}]},
+                {"relative_path": "builtin.r", "edits": [
+                    {"kind": "static", "layer": "builtin", "stats": {"untranslated": []}, "segment": [0, 4]}]}]}
+            plan = {"entries": [{"path": "builtin.r", "patched_sha256": hashlib.sha256(blob).hexdigest()}]}
+            with patch("local_catalog.CACHE", stage), patch("local_catalog.DLL_HASH", hashlib.sha256(b"reader").hexdigest()), \
+                 patch("coverage_details._read_values", return_value={"AB01": "值"}) as decode:
+                self.assertEqual(staged_ui_values(stage, report, plan), {("builtin", "static", "AB01"): "值"})
+                decode.assert_called_once_with(blob, "static", ("AB01",))

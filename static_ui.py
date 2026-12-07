@@ -158,9 +158,35 @@ def _source_key(value):
     return hashlib.md5(value.encode("utf-8")).hexdigest()[:8].upper()
 
 
-def _static_choices(rows, chinese, table_translations, peer_translations=None):
+_DUPLICATE_KEY = re.compile(r"([0-9A-F]{8})\+[1-9][0-9]*")
+
+
+def _duplicate_translations(rows, chinese):
+    """Only a +N family with one observed JP wording and one hash-bound CN spelling may share text."""
+    families = {}
+    for key in rows.keys() | chinese.keys():
+        match = _DUPLICATE_KEY.fullmatch(key)
+        if match:
+            families.setdefault(match[1], []).append(key)
+    verified = {}
+    for base, siblings in families.items():
+        source = chinese.get(base)
+        if (not source or _source_key(source) != base or not rows.get(base)
+                or classify(rows[base], source) not in ("translated", "identical")):
+            continue
+        if any(key in chinese and chinese[key] != source or key in rows and rows[key] != rows[base]
+               for key in siblings):
+            continue
+        for key in siblings:
+            if key in rows and key not in chinese:
+                verified[key] = source
+    return verified
+
+
+def _static_choices(rows, chinese, table_translations, peer_translations=None, prefab_lookup=None, *, use_duplicates=True):
     stats = {"rows": len(rows), "from_cn": 0, "from_jp_embedded": 0, "from_cn_gameplay": 0,
-             "from_verified_layer": 0, "changed": 0, "empty_jp": 0, "untranslated": []}
+             "from_verified_layer": 0, "from_duplicate_key": 0, "changed": 0, "empty_jp": 0, "untranslated": []}
+    duplicates = _duplicate_translations(rows, chinese) if use_duplicates else {}
     translations = {}
     for key, original in rows.items():
         value = original
@@ -179,7 +205,8 @@ def _static_choices(rows, chinese, table_translations, peer_translations=None):
                          and table_translations[original] is None)):
             peer = None
         for source, candidate in (("from_cn", chinese.get(key)), ("from_jp_embedded", _embedded_source(key, original)),
-                                  ("from_cn_gameplay", paired), ("from_verified_layer", peer)):
+                                  ("from_cn_gameplay", paired), ("from_verified_layer", peer),
+                                  ("from_duplicate_key", duplicates.get(key))):
             if candidate is None or (not candidate.strip() and original.strip()):
                 continue
             candidate = _keep_color_syntax(candidate, original)
@@ -187,6 +214,8 @@ def _static_choices(rows, chinese, table_translations, peer_translations=None):
                 continue
             value = candidate
             stats[source] += 1
+            if source == "from_duplicate_key":
+                stats.setdefault("duplicate_keys", []).append(key)
             break
         else:
             if original.strip():
@@ -195,12 +224,35 @@ def _static_choices(rows, chinese, table_translations, peer_translations=None):
                 stats["empty_jp"] += 1
         stats["changed"] += value != original
         translations[key] = value
+    # Only consult authored UI fields when all primary sources were exhausted.
+    # Keep the serialized localization key intact, including any +N suffix.
+    missing = {k for k in stats["untranslated"] if k not in chinese and re.fullmatch(r"[0-9A-F]{8}(?:\+[1-9][0-9]*)?", k)}
+    if prefab_lookup and missing:
+        bound = prefab_lookup(missing)
+        used = {}
+        for key in sorted(missing.intersection(bound)):
+            source = bound[key]["text"]
+            if (_source_key(source) != key.partition("+")[0] or not re.search(r"[\u3400-\u9fff]", source)
+                    or re.search(r"[\u3040-\u30ff]", source)):
+                continue
+            original = rows[key]
+            value = _keep_color_syntax(source, original)
+            if (signature(value) != signature(original) or not _safe_source(original, value)
+                    or classify(original, value) not in ("translated", "identical")):
+                continue
+            translations[key] = value
+            used[key] = bound[key]["asset"]
+            stats["changed"] += value != original
+        stats["prefab_sources"] = used
+        stats["untranslated"] = [k for k in stats["untranslated"] if k not in used]
     return translations, stats
 
 
-def _translate_static(jp, cn, font_chars=None, *, table_translations=None, peer_translations=None):
+def _translate_static(jp, cn, font_chars=None, *, table_translations=None, peer_translations=None, prefab_lookup=None,
+                      use_duplicates=True):
     base, record, start, size, first, rows = _static_table(jp)
-    translations, stats = _static_choices(rows, _static_table(cn)[-1], table_translations, peer_translations)
+    translations, stats = _static_choices(rows, _static_table(cn)[-1], table_translations, peer_translations, prefab_lookup,
+                                          use_duplicates=use_duplicates)
     data = bytearray(jp[start:first])
     for key, value in translations.items():
         data.extend(_aligned_string(key))
@@ -274,6 +326,10 @@ def _fs_header(original, nodes, directory, blocks, compressed):
     return (header.ljust(head_len, b"\0") + info).ljust(data_at, b"\0") + compressed
 
 
+class SegmentCapacityError(ValueError):
+    pass
+
+
 def _repack(directory, nodes, budget):
     plain, compressed = directory / "plain", directory / "compressed"
     with plain.open("wb") as stream:
@@ -290,8 +346,10 @@ def _repack(directory, nodes, budget):
         filters = [{"id": lzma.FILTER_LZMA1, "dict_size": 1 << 20, "lc": 3, "lp": 0, "pb": 2}]
         body = bytes([0x5D]) + struct.pack("<I", 1 << 20) + lzma.compress(src, format=lzma.FORMAT_RAW, filters=filters)
         result = _fs_header(original, nodes, directory, [{"u": len(src), "c": len(body), "f": 1}], body)
-        if len(result) > budget or lzma.decompress(body[5:], format=lzma.FORMAT_RAW, filters=filters) != src:
-            raise ValueError("标准 UnityFS 超过清单为该资源预留的空间")
+        if len(result) > budget:
+            raise SegmentCapacityError("标准 UnityFS 超过清单为该资源预留的空间")
+        if lzma.decompress(body[5:], format=lzma.FORMAT_RAW, filters=filters) != src:
+            raise ValueError("标准 UnityFS 的 LZMA 数据回读不一致")
     else:
         check = directory / "verify"
         check.mkdir()
@@ -309,7 +367,29 @@ def _separate_static_segments(left, right, original_path):
     return left["offset"] + left["slot"] <= right["offset"] or right["offset"] + right["slot"] <= left["offset"]
 
 
-def _inspect_static_sources(target, donor, folder, original_path, table_translations):
+def _pack_static_text(directory, nodes, node, cn_data, budget, font_chars, **sources):
+    original = node.read_bytes()
+    chars = set()
+    translated, stats = _translate_static(original, cn_data, chars, **sources)
+    node.write_bytes(translated)
+    try:
+        packed = _repack(directory, nodes, budget)
+    except SegmentCapacityError:
+        deferred = sorted(set(stats.get("prefab_sources", {})).union(stats.get("duplicate_keys", [])))
+        if not deferred:
+            raise
+        chars.clear()
+        sources.pop("prefab_lookup", None)
+        translated, stats = _translate_static(original, cn_data, chars, **sources, use_duplicates=False)
+        node.write_bytes(translated)
+        packed = _repack(directory, nodes, budget)
+        stats["additional_keys_over_capacity"] = deferred
+    if font_chars is not None:
+        font_chars.update(chars)
+    return packed, stats
+
+
+def _inspect_static_sources(target, donor, folder, original_path, table_translations, prefab_lookup=None):
     if donor is None:
         return {"available_text_warning": "国服对应静态文字表缺失，未生成逐键对照"}, {}
     # Original size, pack CRC and segment CRC must still agree with each manifest.
@@ -327,19 +407,23 @@ def _inspect_static_sources(target, donor, folder, original_path, table_translat
             _, serialized = _unpack_segment(segment, directory)
             tables.append(_static_table(serialized.read_bytes())[-1])
         originals, chinese = tables
-        values, stats = _static_choices(originals, chinese, table_translations)
+        values, stats = _static_choices(originals, chinese, table_translations, prefab_lookup=prefab_lookup)
     except (ValueError, struct.error) as exc:
         return {"available_text_warning": f"原版文件已校验，当前读取器无法生成逐键对照：{exc}"}, {}
     preview = [{"key": key, "jp": originals[key], "cn": value} for key, value in values.items()
                if value != originals[key]]
+    authored = stats.get("prefab_sources", {})
+    for row in preview:
+        if row["key"] in authored:
+            row["prefab"] = authored[row["key"]]
     rejected = set(stats["untranslated"])
     verified = {key: value for key, value in values.items()
-                if key not in rejected and value.strip() and _source_key(value) == key}
+                if key not in rejected and key not in authored and value.strip() and _source_key(value) == key}
     return {"available_text": preview}, verified
 
 
 def build_static_ui(jp: Path, cn: Path, stage_files: Path, *, original_path=None, font_chars=None, table_translations=None,
-                    retained_packs=None):
+                    retained_packs=None, prefab_reader=None):
     """Write verified full packs below stage_files and return per-pack receipts."""
     jp, cn, stage = Path(jp).resolve(), Path(cn).resolve(), Path(stage_files).resolve()
     src_path = original_path or (lambda p: p)
@@ -362,13 +446,28 @@ def build_static_ui(jp: Path, cn: Path, stage_files: Path, *, original_path=None
                 raise ValueError(f"日服 {layer} 缺少可定位的界面文字资源")
         separate = _separate_static_segments(discovered["JP", "active"]["static"],
                                               discovered["JP", "builtin"]["static"], src_path)
+        seen, sources = {}, {}
+
+        def bound_sources(layer, keys):
+            layers = (layer,) if separate else ("active", "builtin")
+            for side in layers:
+                unseen = keys - seen.setdefault(side, set())
+                if unseen:
+                    sources.setdefault(side, {}).update(prefab_reader(jp, side, unseen, src_path))
+                    seen[side].update(unseen)
+            if separate:
+                return sources[layer]
+            return {k: row for k, row in sources["builtin"].items()
+                    if k in sources["active"] and sources["active"][k]["text"] == row["text"]}
+
         for layer in ("builtin", "active"):
             static = discovered["JP", layer]["static"]
             retained = retained_packs and Path(static["path"]).resolve().relative_to(jp).as_posix() in retained_packs
             if retained or (layer == "active" and separate):
                 donor = discovered["CN", layer].get("static") or discovered["CN", "builtin"].get("static")
                 detail, candidates = _inspect_static_sources(
-                    static, donor, root / f"preview-{layer}", src_path, table_translations)
+                    static, donor, root / f"preview-{layer}", src_path, table_translations,
+                    (lambda keys: bound_sources(layer, keys)) if prefab_reader else None)
                 if retained:
                     retained_details[layer] = detail
                 if layer == "active" and separate:
@@ -408,12 +507,13 @@ def build_static_ui(jp: Path, cn: Path, stage_files: Path, *, original_path=None
                         column = columns.index("jp")
                         for row, _ in entries.values():
                             font_chars.update(row[column])
+                    jp_node.write_bytes(translated)
+                    replacement = _repack(workdir, nodes, target["slot"])
                 else:
-                    translated, stats = _translate_static(jp_node.read_bytes(), cn_node.read_bytes(), font_chars,
-                                                          table_translations=table_translations,
-                                                          peer_translations=active_candidates if layer == "builtin" else None)
-                jp_node.write_bytes(translated)
-                replacement = _repack(workdir, nodes, target["slot"])
+                    replacement, stats = _pack_static_text(workdir, nodes, jp_node, cn_node.read_bytes(),
+                        target["slot"], font_chars, table_translations=table_translations,
+                        peer_translations=active_candidates if layer == "builtin" else None,
+                        prefab_lookup=(lambda keys: bound_sources(layer, keys)) if prefab_reader else None)
                 pack = _checked(baseline, target["size"], target["crc"])
                 destination = stage / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)

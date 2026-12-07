@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 
 from coverage_details import resource_rows
 import full_translation as build
@@ -39,7 +40,15 @@ class RuntimeRetainedTests(unittest.TestCase):
 
     def test_ui_and_textures_on_same_pack_stay_original_and_appear_in_details(self):
         retained = build.runtime_retained_packs(self.jp)
-        source = {"path": self.target, "offset": 0, "slot": self.target.stat().st_size}
+        def single_segment(path):
+            data = path.read_bytes()
+            crc = zlib.crc32(data)
+            return {"path": path, "offset": 0, "size": len(data), "slot": len(data), "crc": crc, "slot_crc": crc}
+
+        source = single_segment(self.target)
+        donor_path = self.cn / "source.r"
+        donor_path.write_bytes(b"official Chinese artwork")
+        donor = single_segment(donor_path)
         with patch.object(static_ui, "_locations", return_value={"static": source, "startup": source}), \
              patch.object(static_ui, "_inspect_static_sources", return_value=({"available_text": []}, {})):
             static = static_ui.build_static_ui(self.jp, self.cn, self.stage, retained_packs=retained)
@@ -51,7 +60,7 @@ class RuntimeRetainedTests(unittest.TestCase):
                 catalog.add(suffix)
                 return {suffix: source}
             if data == self.cn and suffix in (suffixes or []):
-                return {suffix: {"path": self.cn / "source.r"}}
+                return {suffix: donor}
             return {}
 
         selection = {}
@@ -80,3 +89,23 @@ class RuntimeRetainedTests(unittest.TestCase):
         row = {"path": self.name, "original_sha256": self.checksum, "patched_sha256": "f" * 64}
         with self.assertRaisesRegex(ValueError, "保留日服原件"):
             build.validate_files(self.stage, self.jp, [row])
+
+    def test_same_revision_late_ui_download_invalidates_cache_without_tracking_patch_bytes(self):
+        (self.jp.parent / "manifest.json").write_text("{}")
+        (self.cn / build.TARGET).write_bytes(b"official")
+        regions = {"JP": self.jp, "CN": self.cn}
+        donor = self.cn / self.name
+        donor.parent.mkdir(parents=True)
+        with patch.object(build, "catalog_hashes", return_value={}):
+            before = build.fingerprint(regions)
+            self.target.write_bytes(b"translated JP contents")
+            donor.with_suffix(".r.part").write_bytes(b"downloading")
+            self.assertEqual(before, build.fingerprint(regions))
+            donor.with_suffix(".r.part").rename(donor)
+            complete = build.fingerprint(regions)
+            self.assertNotEqual(before[0], complete[0])
+            self.assertEqual(before[1], complete[1])
+            builtin = self.cn / "StreamingAssets/.res/default_package" / donor.name
+            builtin.parent.mkdir(parents=True)
+            donor.rename(builtin)
+            self.assertNotEqual(complete[0], build.fingerprint(regions)[0])

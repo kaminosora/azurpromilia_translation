@@ -26,6 +26,19 @@ def serialized_table(rows):
 
 
 class StaticTableTest(unittest.TestCase):
+    def test_plus_numbered_controls_share_only_proven_static_source(self):
+        key = static_ui._source_key("前往")
+        target = {key: "向かう", key+"+1": "向かう", key+"_1": "向かう"}
+        donor = {key: "前往"}
+        values, stats = static_ui._static_choices(target, donor, {})
+        self.assertEqual((values[key+"+1"], stats["from_duplicate_key"]), ("前往", 1))
+        self.assertEqual(values[key+"_1"], "向かう")
+        for rows, cn in ((target | {key+"+2": "移動"}, donor), (target, {key: "出发"}),
+                         (target, donor | {key+"+2": "不同上下文"})):
+            self.assertEqual(static_ui._static_choices(rows, cn, {})[0][key+"+1"], "向かう")
+        # A directly localized, context-specific override always wins.
+        self.assertEqual(static_ui._static_choices(target, donor | {key+"+1": "打开"}, {})[0][key+"+1"], "打开")
+
     def test_key_matching_formatting_and_embedded_sources(self):
         chinese = "元素·一"
         key = hashlib.md5(chinese.encode()).hexdigest()[:8].upper()

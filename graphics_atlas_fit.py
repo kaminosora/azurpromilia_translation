@@ -16,11 +16,24 @@ import urllib.request
 import zipfile
 
 from graphics_atlases import _atlas, _require, _vacant_offset
-from graphics_textures import _locate
+from graphics_textures import _locate, _shared_claims
 from static_ui import _checked, _fs_header, _repack, _unpack, _unpack_segment
 
 
+PAGED_LABEL_PAIRS = {
+    "RecommendPage": {
+        "tex_recommend_vehicle_img_cl1_main_title": {
+            "ec7d6a46726a3726b88e8eb2b733c280fe2ce7af4bf1ca3c9b42e847d4d35078",
+            "6f374cdc3168a7df71103762fa24fa3b2db8fb2d2513580f6d48bf97ba750755"},
+        "tex_shopclothing_word_title": {"37b3667f09f0ff13415f959bb6502e83fc01f8ef719d0e5b19b7b38b9c9af3b3"},
+    },
+    "EntrustTask": {
+        "tex_dungeonentrust_word_js": {"f9626cc100e3384fe64c4d850cec4b2593a91e58e847e3a99e3196b47586e895"},
+    },
+}
+
 LABELS = {
+    **{name: tuple(pairs) for name, pairs in PAGED_LABEL_PAIRS.items()},
     "ActivityCommit": ("tex_game_events_subitem_logo_1",
                        *(f"tex_game_events_subitem_worg_logo_{i}" for i in range(2,8))),
     "ActivityMain": ("tex_game_events_day_attendance_bg_btnrukou6",),
@@ -388,7 +401,17 @@ def _write_position(serialized, moved):
     struct.pack_into("<4f",serialized,moved.position+80,*moved.uv)
 
 
-def _apply_labels(jp,cn,jfile,names,atomic):
+def _label_pair(jp,cn,name,jimage,cimage):
+    pair = hashlib.sha256()
+    for atlas, image in ((jp, jimage), (cn, cimage)):
+        _require(atlas[0].count(name) == 1, "两区没有唯一的同名精灵")
+        art = _region_crop(image, atlas[1][atlas[0].index(name)])
+        pair.update(struct.pack("<II", *art.size))
+        pair.update(art.tobytes())
+    return pair.hexdigest()
+
+
+def _apply_labels(jp,cn,jfile,names,atomic, *, reviewed_pairs=None):
     from PIL import Image
     raw=bytearray(jp[-1].read_bytes())
     visible=Image.frombytes("RGBA",jp[2:4],bytes(raw),"bcn",3)
@@ -396,7 +419,16 @@ def _apply_labels(jp,cn,jfile,names,atomic):
     serialized=bytearray(jfile.read_bytes())
     results={}
     successes={}
+    if reviewed_pairs:
+        for name in names:
+            try:
+                _require(_label_pair(jp,cn,name,visible,donor) in reviewed_pairs[name],
+                         "两区当前图块的像素与已审核的成对字图不符")
+            except ValueError as exc:
+                results[name] = str(exc)
     for name in names:
+        if name in results:
+            continue
         try:
             blocks,moved,quality=_fit(jp,cn,raw,visible,donor,name)
         except ValueError as exc:
@@ -422,7 +454,7 @@ def _apply_labels(jp,cn,jfile,names,atomic):
     return successes,results
 
 
-def build_atlas_fit(jp,cn,stage_files,*,previous=(),report=None,original_path=None):
+def build_atlas_fit(jp,cn,stage_files,*,previous=(),report=None,original_path=None,retained_packs=None):
     """Layer fitted labels on identified official or previously rebuilt atlas segments."""
     _pillow()
     jp,cn,stage=(Path(p).resolve() for p in (jp,cn,stage_files))
@@ -435,9 +467,13 @@ def build_atlas_fit(jp,cn,stage_files,*,previous=(),report=None,original_path=No
     done,entries,details={},{},{}
     with tempfile.TemporaryDirectory(prefix="azp-atlas-fit-") as tmp:
         root=Path(tmp)
+        layers = {}
         for layer in ("active","builtin"):
             targets=_locate(jp,"Assets/ResourcesLang/jp/",layer,resolve,suffixes=suffixes)
             donors=_locate(cn,"Assets/ResourcesAssets/",layer,identity,suffixes=suffixes)
+            layers[layer] = suffixes, targets, donors
+        _, conflicts = _shared_claims(jp, layers)
+        for layer, (_,targets,donors) in layers.items():
             for suffix in suffixes:
                 name=Path(suffix).stem
                 labels=LABELS[name]
@@ -450,6 +486,10 @@ def build_atlas_fit(jp,cn,stage_files,*,previous=(),report=None,original_path=No
                 relative=path.relative_to(jp).as_posix()
                 off,slot=target["offset"],target["slot"]
                 address=(relative,off,slot)
+                hold = (retained_packs or {}).get(relative) or conflicts.get(address)
+                if hold:
+                    status.update({n:hold for n in labels})
+                    continue
                 if address in done:
                     oldname,prior_status=done[address]
                     _require(oldname==name,"多个图集共用同一物理位置")
@@ -472,17 +512,20 @@ def build_atlas_fit(jp,cn,stage_files,*,previous=(),report=None,original_path=No
                              "与前序未知修改覆盖同一图集")
                     jnodes,jfile=_unpack_prior(sub,jdir)
                 cnodes,cfile=_unpack(donors[suffix],cdir,identity)
+                reviewed = PAGED_LABEL_PAIRS.get(name)
+                page_labels = labels if reviewed else ()
                 try:
-                    j=_atlas(jnodes,jdir,jfile,name)
-                    c=_atlas(cnodes,cdir,cfile,name)
+                    j=_atlas(jnodes,jdir,jfile,name,page_labels=page_labels)
+                    c=_atlas(cnodes,cdir,cfile,name,page_labels=page_labels)
                 except (ValueError,struct.error) as exc:
                     status.update({n:str(exc) for n in labels})
                     continue
-                changes,checks=_apply_labels(j,c,jfile,labels,name in ("ActivityCommit","Favorability"))
+                changes,checks=_apply_labels(j,c,jfile,labels,name in ("ActivityCommit","Favorability"),
+                                            reviewed_pairs=reviewed)
                 status.update(checks)
                 if not changes:
                     continue
-                _atlas(jnodes,jdir,jfile,name)
+                _atlas(jnodes,jdir,jfile,name,page_labels=page_labels)
                 try:
                     packed=_repack(jdir,jnodes,slot)
                 except ValueError as exc:

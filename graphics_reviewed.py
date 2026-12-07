@@ -1,6 +1,7 @@
 """Visual review of region artwork. Digests identify the reviewed official UnityFS segments."""
 
 import hashlib
+import struct
 from functools import lru_cache
 from pathlib import Path
 
@@ -343,3 +344,72 @@ def banner_is_current(suffix, target, donor, jp_digest, cn_digest):
     pair = (jp_digest(target), cn_digest(donor))
     return (pair == expected or pair == BUILTIN_BANNER_PAIRS.get(suffix)
             or (suffix, *pair) in REVIEWED_BANNER_UPDATES)
+
+
+def banner_content_digest(parts):
+    """Bind all encoded pixels, sampling settings, sprite placement and render mesh."""
+    _, _, start, length = parts["sprite"]
+    h = hashlib.sha256(b"JP-CN reviewed banner v1\0")
+    for data in (parts["texture"], parts["geometry"], parts["data"][parts["mesh"]:start + length],
+                 parts["stream"].read_bytes()):
+        h.update(struct.pack("<Q", len(data)))
+        h.update(data)
+    return h.digest()
+
+
+def banner_content_pair(target, donor):
+    return hashlib.sha256(banner_content_digest(target) + banner_content_digest(donor)).hexdigest()
+
+
+# Each entry is a complete JP/CN pair, derived only from an already reviewed pair of official segments.
+BANNER_CONTENT_PAIRS = {
+    "UI/Texture/MainBanner/tex_main_banner_101.png": (
+        "ea704bd9a2ed864b49c3a8c2ecfa9ca1f4feb36e8ac07489e6bfd792ea8b2b93",
+    ),
+    "UI/Texture/MainBanner/tex_main_banner_102.png": (
+        "13eb5bbd0055bc4eb833e2ab4ff7d3119e6d553d5bbf16107a82172f58edbada",
+    ),
+    "UI/Texture/MainBanner/tex_main_banner_109.png": (
+        "f55daeefc048c1145790658ac3a9139100c7d58ec2e945fd14b0e2bd89a66657",
+    ),
+    "UI/Texture/MainBanner/tex_main_banner_110.png": (
+        "6cbe68f69eff523e2da7f987ab50b3c854bcb2e97ed2b5ad3b60daef51429b42",
+    ),
+    "UI/Texture/MainBanner/tex_main_banner_208.png": (
+        "2fc54d3f78f2760aa5e67f7185fab87df6cf7ba302fa1a36b5ea0d0697c153e0",
+    ),
+    "UI/Texture/MainBanner/tex_main_banner_209.png": (
+        "77c407ea3bb38c945d64e16954fd797ef5a9a6160c6d2d82d1245188303327f8",
+    ),
+    "UI/Texture/MainBanner/tex_main_banner_210.png": (
+        "a7887fcd3cb8789fe4a4ab2309042a846065bf02b2066d9d17e143d1e34d6cc4",
+    ),
+    "UI/Texture/MainBanner/tex_main_banner_212.png": (
+        "0ed4463a8f6bff77bd9f73ea20ad2abacc69c61e3dfeb3cb17789cc068d18434",
+    ),
+    "UI/Texture/MainBanner/tex_main_banner_213.png": (
+        "b86c07d6d95e27bfe85b0a3f207c840c4360bcdeec62570e2c7c23447fd72309",
+    ),
+    "UI/Texture/MainBanner/tex_main_banner_216.png": (
+        "abff715b31e0f7bd5cb29228ad0b4a83fe2bed4a0f15401984a7309bc411ef6f",
+    ),
+    "UI/Texture/MainBanner/tex_main_banner_218.png": (
+        "689de01acc32ce9a03fdf6caf68e062c316dd8ec0a5e0ed7820e9afe1c24329b",
+    ),
+    "UI/Texture/MainBanner/tex_main_banner_gacha_1001.png": (
+        "55100f6df903ffc890456d3d11d533f375a4a7790bccc13371d5ca577d653b32",
+        "601a3149aecd79bb6ec42a6bc35c240aa80a7e662e871b8afff71b8ecf9c2149",
+    ),
+    "UI/Texture/MainBanner/tex_main_banner_gacha_1002.png": (
+        "0fa008a834c94028d7e38779fa25850d049590a512823d9aef5ab616d1278bb2",
+        "fbcca52dbc32d03696f16cd206b7a8ede6c9a0839a639a2c293229b2036b3e55",
+    ),
+    "UI/Texture/MainBanner/tex_main_banner_gacha_2001.png": (
+        "34df99288ad161167fc76b716586b320729723591c1497f48bb998a935be11f6",
+        "ad6d4ee420867b1b48b6f40bd0dd5d3212739abde9c51757e24612493eb680e5",
+    ),
+    "UI/Texture/MainBanner/tex_main_banner_gacha_2002.png": (
+        "38ae63d976281916ff10453c92f734ccfefc8489c5621fc1a6160e285f5c956d",
+        "7eab499c752a349bc72b37483c1362bbf200f1474cf44446ae4c1f50ec30af8b",
+    ),
+}

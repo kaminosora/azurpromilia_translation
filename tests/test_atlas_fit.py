@@ -14,6 +14,20 @@ except ImportError:
     Image = None
 
 
+class TexturePageTests(unittest.TestCase):
+    def test_write_is_limited_to_one_complete_pixel_page(self):
+        from graphics_atlases import TexturePage
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "stream"
+            path.write_bytes(b"abcd0123wxyz")
+            target = TexturePage(path, 4, 4)
+            self.assertEqual(target.read_bytes(), b"0123")
+            with self.assertRaises(ValueError):
+                target.write_bytes(b"too long")
+            target.write_bytes(b"5678")
+            self.assertEqual(path.read_bytes(), b"abcd5678wxyz")
+
+
 class TeamAtlasEncodingTests(unittest.TestCase):
     def test_reviewed_pair_reconstructs_both_nodes_using_existing_single_block_reader(self):
         original = b"UnityFS\0" + struct.pack(">I", 8) + b"5.x.x\0" + b"2022.3.62f3\0"

@@ -8,11 +8,12 @@ from pathlib import Path
 
 from graphics_fitted_titles import (MAILBOX, MAINSTORY, MAINSTORY_MARGIN_BLOCKS,
                                    fit_mailbox_pixels, fit_mainstory_pixels)
-from graphics_reviewed import (HOME_CN, HOME_JP, HOME_NAMES, HOME_SPRITES, STANDALONE, SURVEY_COMPONENTS,
-                               banner_is_current, compact_banner, retained_outcome, segment_reader)
+from graphics_reviewed import (BANNER_CONTENT_PAIRS, HOME_CN, HOME_JP, HOME_NAMES, HOME_SPRITES, STANDALONE,
+                               SURVEY_COMPONENTS, banner_content_pair, banner_is_current, compact_banner,
+                               retained_outcome, segment_reader)
 from local_catalog import _manifest, reader_command
 from startup import serialized_objects
-from static_ui import _checked, _reader, _repack, _string, _unpack
+from static_ui import _checked, _checked_segment, _reader, _repack, _string, _unpack
 
 
 SUFFIXES = tuple(
@@ -206,6 +207,35 @@ def _inventory_report(catalogs, outcomes):
             "by_layer_counts": by_layer_counts, "images": rows, "atlas_paths": [JP_ROOT + path for path in atlases]}
 
 
+def _shared_claims(jp, layers):
+    """Reject conflicting owners or donors before changing a segment used by both layers."""
+    owners = {}
+    for layer, (_, targets, _) in layers.items():
+        for suffix, item in targets.items():
+            rel = Path(item["path"]).resolve().relative_to(jp).as_posix()
+            owners.setdefault((rel, item["offset"], item["slot"]), []).append((layer, suffix))
+    shared = {address: claims for address, claims in owners.items() if len(claims) > 1
+              and any(name in layers[layer][0] for layer, name in claims)}
+    conflicts = {}
+    for address, claims in shared.items():
+        if len({name for _, name in claims}) != 1:
+            conflicts[address] = "多个逻辑图片共用日服同一资源段"
+            continue
+        targets = [layers[layer][1][name] for layer, name in claims]
+        if len({(i["size"], i["crc"], i["slot_crc"]) for i in targets}) != 1:
+            conflicts[address] = "日服各层清单对共享资源段的官方校验信息不同"
+            continue
+        sources = [layers[layer][2].get(name) for layer, name in claims]
+        if not all(sources):
+            conflicts[address] = "日服各层共用此资源段，但部分国服供体缺失"
+            continue
+        variants = {(i["path"], i["offset"], i["slot"], i["size"], i["crc"], i["slot_crc"]): i for i in sources}
+        if len(variants) > 1 and len({hashlib.sha256(_checked_segment(i, Path)).digest()
+                                      for i in variants.values()}) != 1:
+            conflicts[address] = "日服各层共用此资源段，但国服各层对应的图片内容不同"
+    return shared, conflicts
+
+
 def build_textures(jp, cn, stage_files, *, original_path=None, report=None, retained_packs=None):
     """Stage standalone title/rating artwork and return one receipt per pack."""
     jp, cn, stage = (Path(p).resolve() for p in (jp, cn, stage_files))
@@ -224,6 +254,7 @@ def build_textures(jp, cn, stage_files, *, original_path=None, report=None, reta
     jp_digest, cn_digest = segment_reader(resolver), segment_reader(identity)
     with tempfile.TemporaryDirectory(prefix="azp-images-") as tmp:
         root = Path(tmp)
+        layers = {}
         for layer in ("active", "builtin"):
             catalog = catalogs[layer] = set()
             targets = _locate(jp, JP_ROOT, layer, resolver, catalog=catalog)
@@ -239,6 +270,10 @@ def build_textures(jp, cn, stage_files, *, original_path=None, report=None, reta
                 donors.update(_locate(cn, "Assets/ResourcesLang/chs/", layer, identity, suffixes=missing))
             home_donors = _locate(cn, HOME_CN, layer, identity, suffixes=sorted(HOME_NAMES.intersection(home_catalog)))
             donors.update({HOME_JP + name: item for name, item in home_donors.items()})
+            layers[layer] = selected, targets, donors
+        shared, conflicts = _shared_claims(jp, layers)
+        for layer, (selected, targets, donors) in layers.items():
+            catalog = catalogs[layer]
             results = outcomes[layer] = {s: retained_outcome(s, targets.get(s), jp_digest) for s in catalog}
             ready = set()
             preserved = set()
@@ -254,22 +289,18 @@ def build_textures(jp, cn, stage_files, *, original_path=None, report=None, reta
                     results[suffix] = {"status": "skipped", "reason": retained_packs[rel], "retained_pack": rel}
                     preserved.add(suffix)
                     continue
-                if not banner_is_current(suffix, target, donor, jp_digest, cn_digest):
-                    results[suffix] = {"status": "skipped", "reason": "两服横幅素材与已审查的同一期活动图不一致"}
-                    continue
                 off, slot = target["offset"], target["slot"]
                 address = (rel, off, slot)
+                if address in conflicts:
+                    results[suffix] = {"status": "skipped", "reason": conflicts[address]}
+                    continue
                 if address in checked_addresses:
-                    known, outcome = checked_addresses[address]
-                    if known == suffix:
-                        results[suffix] = outcome.copy()
-                    else:
-                        results[suffix] = {"status": "skipped", "reason": "该物理段已指向其他逻辑图片"}
+                    results[suffix] = checked_addresses[address].copy()
                     if results[suffix]["status"] in ("replaced", "identical"):
                         ready.add(suffix)
                     continue
                 outcome = results[suffix] = {}
-                checked_addresses[address] = (suffix, outcome)
+                checked_addresses[address] = outcome
                 directory = root / f"{layer}-{i}-jp"
                 other = root / f"{layer}-{i}-cn"
                 try:
@@ -283,6 +314,10 @@ def build_textures(jp, cn, stage_files, *, original_path=None, report=None, reta
                 try:
                     left = _parts(directory, jnodes, jasset, Path(suffix).stem)
                     right = _parts(other, cnodes, casset, Path(suffix).stem)
+                    if not banner_is_current(suffix, target, donor, jp_digest, cn_digest):
+                        _need(banner_content_pair(left, right) in BANNER_CONTENT_PAIRS.get(suffix, ()),
+                              "两服横幅的像素、纹理属性或精灵网格与已审查的同一期活动图不符")
+                        outcome["pairing"] = "reviewed_content"
                     serialized = _copy_geometry(left, right)
                 except (ValueError, struct.error) as exc:
                     outcome.update(status="skipped", reason=str(exc))
@@ -329,6 +364,12 @@ def build_textures(jp, cn, stage_files, *, original_path=None, report=None, reta
                     retained_components.setdefault(layer, set()).update(group)
                 if group.intersection(catalog) and not group.issubset(ready | preserved):
                     incomplete_components.update(group)
+    for group in (TITLE_COMPONENTS, SURVEY_COMPONENTS):
+        for claims in shared.values():
+            if any(name in group and name in retained_components.get(layer, ()) for layer, name in claims):
+                for layer, name in claims:
+                    if name in group:
+                        retained_components.setdefault(layer, set()).update(group)
     for layer, results in outcomes.items():
         for path in (incomplete_components | retained_components.get(layer, set())).intersection(results):
             if results[path]["status"] == "replaced":
