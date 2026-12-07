@@ -340,7 +340,7 @@ def retained_outcome(suffix, target, digest):
 def banner_is_current(suffix, target, donor, jp_digest, cn_digest):
     expected = BANNER_PAIRS.get(suffix)
     if expected is None:
-        return True
+        return False
     pair = (jp_digest(target), cn_digest(donor))
     return (pair == expected or pair == BUILTIN_BANNER_PAIRS.get(suffix)
             or (suffix, *pair) in REVIEWED_BANNER_UPDATES)

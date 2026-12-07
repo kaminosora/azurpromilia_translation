@@ -26,6 +26,6 @@ class ReviewedBannerTests(unittest.TestCase):
         other_banner = "UI/Texture/MainBanner/tex_main_banner_gacha_2002.png"
         self.assertFalse(banner_is_current(other_banner, "active", "updated", jp.__getitem__, cn.__getitem__))
 
-    def test_unrelated_image_skips_banner_digest_checks(self):
+    def test_unreviewed_path_never_grants_an_exact_pair_without_reading_digests(self):
         logo = "UI/Texture/Photo/tex_login_icon_logo2.png"
-        self.assertTrue(banner_is_current(logo, "jp", "cn", self.fail, self.fail))
+        self.assertFalse(banner_is_current(logo, "jp", "cn", self.fail, self.fail))

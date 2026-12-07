@@ -27,7 +27,7 @@ def _headers(data, pos, size, count):
     return fields
 
 
-def _layout(data, offset, name):
+def _layout(data, offset, name, *, primary_key=None):
     size = U32.unpack_from(data, offset)[0]
     start = offset + 4
     end = start + size
@@ -39,7 +39,7 @@ def _layout(data, offset, name):
     check(0 < cols <= 1024 and records >= 3 and meta_end + 8 <= end, "共享表结构越界")
     types = _headers(data, types_pos, types_size, cols)
     names = _headers(data, names_pos, names_size, cols)
-    key, key_type, _ = DISPLAY_COLUMNS[name]
+    key, key_type = primary_key or DISPLAY_COLUMNS[name][:2]
     check(names[0] == key and types[0] == key_type and len(names) == len(set(names)),
           f"共享表 {name} 主键或字段结构已变化")
     check(all(t in {"int", "string", "bool", "float"} for t in types), f"共享表 {name} 字段宽度尚未支持")

@@ -3,6 +3,8 @@
 from pathlib import Path
 import tempfile
 
+from banner_artwork import is_main_banner
+from banner_catalog_binding import banner_picture_paths
 from game_fonts import locate as locate_fonts
 from gametables import StringPool
 from graphics_atlas_fit import LABELS
@@ -15,6 +17,20 @@ from local_catalog import prepare
 from static_ui import _locations as locate_static
 from translate import TARGET, data_dir
 from version_preflight import catalog_hashes, ensure_no_target_downloads
+
+
+def catalog_texture_names(pool, configured_pictures):
+    names = set(configured_pictures)
+    for i in range(pool.count):
+        value = pool.text(i)
+        if not value:
+            continue
+        for prefix in ("Assets/ResourcesAssets/", "Assets/ResourcesLang/chs/"):
+            if value.startswith(prefix):
+                suffix = value[len(prefix):]
+                if NUMBERED_TITLES.fullmatch(suffix) or is_main_banner(suffix):
+                    names.add(suffix)
+    return names
 
 
 def select_files(cn, *, progress=print):
@@ -53,15 +69,9 @@ def select_files(cn, *, progress=print):
             movies, _, _ = locate_movies(root, catalog, "CN", layer)
             for item in movies.values():
                 register(item)
-            names = titles.copy()
             pool = StringPool((catalog / "pool.bin").read_bytes())
-            for i in range(pool.count):
-                value = pool.text(i)
-                if not value:
-                    continue
-                for prefix in (base, localized):
-                    if value.startswith(prefix) and NUMBERED_TITLES.fullmatch(value[len(prefix):]):
-                        names.add(value[len(prefix):])
+            configured = [] if meta["table"].get("missing") else banner_picture_paths(catalog)
+            names = titles | catalog_texture_names(pool, configured)
             # Keep both catalog namespaces available to the original game's fallback lookup.
             for prefix, wanted in ((base, names | atlases), (localized, names),
                                    (HOME_CN, HOME_NAMES), ("", effects)):

@@ -6,6 +6,7 @@ import struct
 import tempfile
 from pathlib import Path
 
+from banner_artwork import is_main_banner, ui_picture_key, verify_event_title
 from graphics_fitted_titles import (MAILBOX, MAINSTORY, MAINSTORY_MARGIN_BLOCKS,
                                    fit_mailbox_pixels, fit_mainstory_pixels)
 from graphics_reviewed import (BANNER_CONTENT_PAIRS, HOME_CN, HOME_JP, HOME_NAMES, HOME_SPRITES, STANDALONE,
@@ -46,6 +47,7 @@ SUFFIXES = tuple(
 # These five sprites form a single event title, including its separate strokes.
 TITLE_COMPONENTS = frozenset(s for s in SUFFIXES if "/ActivityStarLevel/" in s)
 JP_ROOT = "Assets/ResourcesLang/jp/"
+PUBLIC_TEXTURES = "Assets/ResourcesAssets/UI/Texture/"
 NUMBERED_TITLES = re.compile(
     r"UI/Texture/(?:Achievement/tex_achievement_text_[0-9]+"
     r"|EntrustMainBg/EntrustChapter/tex_dungeonentrust_chapter_logo_[0-9]+)\.png"
@@ -58,7 +60,11 @@ $catalog = @(if ($p.discover) {
     for ($i = 0; $i -lt $pool.Count; $i++) {
         $name = $pool.GetString($i)
         if ($name -and $name.StartsWith($p.prefix, [StringComparison]::Ordinal) -and
-            $name -match '\.(png|jpg|jpeg|tga|psd|webp|spriteatlas)$') { $name.Substring($p.prefix.Length) }
+            $name -match '\.(png|jpg|jpeg|tga|psd|webp|spriteatlas)$') {
+            $suffix = $name.Substring($p.prefix.Length)
+            if (!$p.carouselOnly -or $suffix.StartsWith("MainBanner/", [StringComparison]::OrdinalIgnoreCase) -or
+                $suffix -cin $p.suffixes) { $suffix }
+        }
     }
 })
 $selected = if ($p.discover) { $catalog } else { $p.suffixes }
@@ -85,7 +91,7 @@ def _locate(data, prefix, layer, resolver, *, suffixes=None, catalog=None):
     _checked(path, pool["size"], pool["crc"])
     result = reader_command(_LOCATE, {"data": data, "prefix": prefix, "active": active,
                                       "pool": path, "suffixes": list(SUFFIXES if suffixes is None else suffixes),
-                                      "discover": catalog is not None,
+                                      "discover": catalog is not None, "carouselOnly": prefix == PUBLIC_TEXTURES,
                                       "manifest": _manifest(data, "default_package", layer)[0]})
     if catalog is not None:
         catalog.update(result["catalog"])
@@ -200,7 +206,9 @@ def _inventory_report(catalogs, outcomes):
         for layer, detail in layers.items():
             totals = by_layer_counts[layer]
             totals[detail["status"]] = totals.get(detail["status"], 0) + 1
-        rows.append({"path": path if path.startswith("Assets/") else JP_ROOT + path, "status": status, "layers": layers})
+        located_path = next((row["manifest_path"] for row in layers.values() if row.get("manifest_path")), None)
+        rows.append({"path": located_path or (path if path.startswith("Assets/") else JP_ROOT + path),
+                     "status": status, "layers": layers})
     return {"candidate_images": len(images), "png_candidates": sum(s.lower().endswith(".png") for s in images),
             "counts": counts, "by_layer": {layer: sum(path in paths_in_layer for path in images)
                                            for layer, paths_in_layer in catalogs.items()},
@@ -236,7 +244,34 @@ def _shared_claims(jp, layers):
     return shared, conflicts
 
 
-def build_textures(jp, cn, stage_files, *, original_path=None, report=None, retained_packs=None):
+def _location(item):
+    return (Path(item["path"]).resolve(), item["offset"], item["slot"], item["size"], item["crc"], item["slot_crc"])
+
+
+def _banner_pair(suffix, binding, target, donor, jp_digest, cn_digest, parts):
+    """Use the same decision for protected previews and writable Japanese containers."""
+    if binding.get("explicit_conflict"):
+        raise UnsupportedArtwork(binding.get("reason") or "两服活动配置冲突")
+    if banner_is_current(suffix, target, donor, jp_digest, cn_digest):
+        return "reviewed_segment", "两服完整资源段均与已核对的画面相同"
+    left, right = parts()
+    if suffix in BANNER_CONTENT_PAIRS and banner_content_pair(left, right) in BANNER_CONTENT_PAIRS[suffix]:
+        return "reviewed_content", "两服纹理、精灵网格及完整像素分别与已核对的画面相同"
+    # An unreviewed title may change only sampled pixels, never texture sampling, UV or the visible region.
+    def render_layout(item):
+        _, _, start, length = item["sprite"]
+        return item["texture"], item["geometry"], item["data"][item["mesh"]:start + length]
+    _need(render_layout(left) == render_layout(right), "两服纹理属性、取样区域或网格不同，无法只替换标题像素")
+    if left["stream"].read_bytes() == right["stream"].read_bytes():
+        return "identical_pixels", "两服使用相同像素及精灵取样区域"
+    try:
+        decision = verify_event_title(left, right, binding)
+    except (ValueError, ImportError, OSError) as exc:
+        raise UnsupportedArtwork(str(exc)) from exc
+    return decision, "两服配置指向同一活动，标题 OCR 各自吻合，标题外像素一致"
+
+
+def build_textures(jp, cn, stage_files, *, original_path=None, report=None, retained_packs=None, banner_bindings=None):
     """Stage standalone title/rating artwork and return one receipt per pack."""
     jp, cn, stage = (Path(p).resolve() for p in (jp, cn, stage_files))
     identity = lambda p: p
@@ -248,6 +283,10 @@ def build_textures(jp, cn, stage_files, *, original_path=None, report=None, reta
     checked_addresses = {}
     catalogs = {}
     outcomes = {}
+    path_conflicts = {}
+    jp_paths = {}
+    blocked_targets = {}
+    bindings = {}
     pending = []
     incomplete_components = set()
     retained_components = {}
@@ -256,71 +295,127 @@ def build_textures(jp, cn, stage_files, *, original_path=None, report=None, reta
         root = Path(tmp)
         layers = {}
         for layer in ("active", "builtin"):
+            bound = bindings[layer] = {ui_picture_key(s): b for s, b in (banner_bindings or {}).get(layer, {}).items()
+                                       if ui_picture_key(s) and isinstance(b, dict)}
             catalog = catalogs[layer] = set()
             targets = _locate(jp, JP_ROOT, layer, resolver, catalog=catalog)
+            manifest_paths = jp_paths[layer] = {name: JP_ROOT + name for name in targets}
+            public_catalog = set()
+            public = _locate(jp, PUBLIC_TEXTURES, layer, resolver, catalog=public_catalog,
+                             suffixes=[s[len("UI/Texture/"):] for s in bound])
+            catalog.update("UI/Texture/" + name for name in public_catalog)
+            catalog.update(bound)
+            for name, item in public.items():
+                s = "UI/Texture/" + name
+                if s in targets and _location(targets[s]) != _location(item):
+                    reason = "日服公共目录与日语目录中存在不同的同名轮播图"
+                    path_conflicts[layer, s] = reason
+                    for alternate in (targets[s], item):
+                        loc, off, slot, *_ = _location(alternate)
+                        blocked_targets[loc.relative_to(jp).as_posix(), off, slot] = reason
+                else:
+                    targets[s] = item
+                    manifest_paths.setdefault(s, PUBLIC_TEXTURES + name)
             home_catalog = set()
             home_targets = _locate(jp, HOME_JP, layer, resolver, catalog=home_catalog)
             targets.update({HOME_JP + name: item for name, item in home_targets.items()})
             catalog.update(HOME_JP + name for name in home_catalog if not name.lower().endswith(".spriteatlas"))
-            selected = sorted(s for s in catalog if s in SUFFIXES or s in STANDALONE or NUMBERED_TITLES.fullmatch(s))
+            selected = sorted(s for s in catalog if s in SUFFIXES or s in STANDALONE or NUMBERED_TITLES.fullmatch(s)
+                              or is_main_banner(s) or s in bound)
             game_paths = [s for s in selected if not s.startswith(HOME_JP)]
             donors = _locate(cn, "Assets/ResourcesAssets/", layer, identity, suffixes=game_paths)
-            missing = sorted(set(game_paths).difference(donors))
-            if missing:
-                donors.update(_locate(cn, "Assets/ResourcesLang/chs/", layer, identity, suffixes=missing))
+            regional = sorted(s for s in game_paths if s not in donors or is_main_banner(s) or s in bound)
+            if regional:
+                for s, item in _locate(cn, "Assets/ResourcesLang/chs/", layer, identity, suffixes=regional).items():
+                    if s in donors and _location(donors[s]) != _location(item):
+                        path_conflicts[layer, s] = "国服公共目录与中文目录中存在不同的同名轮播图"
+                    else:
+                        donors[s] = item
             home_donors = _locate(cn, HOME_CN, layer, identity, suffixes=sorted(HOME_NAMES.intersection(home_catalog)))
             donors.update({HOME_JP + name: item for name, item in home_donors.items()})
             layers[layer] = selected, targets, donors
         shared, conflicts = _shared_claims(jp, layers)
+        conflicts.update(blocked_targets)
+        for address, claims in shared.items():
+            claim_bindings = [bindings[layer].get(name, {}) for layer, name in claims]
+            if any(b != claim_bindings[0] for b in claim_bindings) or any(c in path_conflicts for c in claims):
+                conflicts[address] = "同一日服资源段在不同层的活动关系、用途或素材来源不一致"
         for layer, (selected, targets, donors) in layers.items():
             catalog = catalogs[layer]
             results = outcomes[layer] = {s: retained_outcome(s, targets.get(s), jp_digest) for s in catalog}
             ready = set()
             preserved = set()
             for i, suffix in enumerate(selected):
+                binding = bindings[layer].get(suffix, {})
+                carousel = is_main_banner(suffix) or suffix in bindings[layer]
+                detail = {"decision": "retained", "reason": "", "binding": binding}
+                outcome = results[suffix] = {"carousel": detail} if carousel else {}
+                if carousel and suffix in jp_paths[layer]:
+                    outcome["manifest_path"] = jp_paths[layer][suffix]
                 if suffix not in targets or suffix not in donors:
                     region = "日服" if suffix not in targets else "国服"
-                    results[suffix] = {"status": "skipped", "reason": f"{region}本层的官方清单或本机资源缺少对应图片"}
+                    outcome.update(status="skipped", reason=f"{region}本层的官方清单或本机资源缺少对应图片")
+                    detail["reason"] = outcome["reason"]
                     continue
                 target, donor = targets[suffix], donors[suffix]
                 path = Path(target["path"]).resolve()
                 rel = path.relative_to(jp).as_posix()
-                if retained_packs and rel in retained_packs:
-                    results[suffix] = {"status": "skipped", "reason": retained_packs[rel], "retained_pack": rel}
+                retained = (retained_packs or {}).get(rel)
+                if retained:
+                    outcome.update(status="skipped", reason=retained, retained_pack=rel)
                     preserved.add(suffix)
-                    continue
+                    if not carousel:
+                        continue
                 off, slot = target["offset"], target["slot"]
                 address = (rel, off, slot)
-                if address in conflicts:
-                    results[suffix] = {"status": "skipped", "reason": conflicts[address]}
+                conflict = conflicts.get(address) or path_conflicts.get((layer, suffix))
+                if conflict:
+                    outcome.update(status="skipped", reason=conflict)
+                    detail["reason"] = conflict
                     continue
                 if address in checked_addresses:
                     results[suffix] = checked_addresses[address].copy()
+                    if carousel and suffix in jp_paths[layer]:
+                        results[suffix]["manifest_path"] = jp_paths[layer][suffix]
                     if results[suffix]["status"] in ("replaced", "identical"):
                         ready.add(suffix)
                     continue
-                outcome = results[suffix] = {}
                 checked_addresses[address] = outcome
                 directory = root / f"{layer}-{i}-jp"
                 other = root / f"{layer}-{i}-cn"
+                loaded = []
+                def load():
+                    if not loaded:
+                        try:
+                            nodes, asset = _unpack(target, directory, resolver)
+                            cnodes, casset = _unpack(donor, other, identity)
+                        except ValueError as exc:
+                            if "资源包内的 Unity 序列化节点不唯一" in str(exc):
+                                raise UnsupportedArtwork(str(exc)) from exc
+                            raise
+                        try:
+                            loaded.extend((nodes, asset, _parts(directory, nodes, asset, Path(suffix).stem),
+                                           _parts(other, cnodes, casset, Path(suffix).stem)))
+                        except (ValueError, struct.error) as exc:
+                            raise UnsupportedArtwork(str(exc)) from exc
+                    return loaded[2], loaded[3]
                 try:
-                    jnodes, jasset = _unpack(target, directory, resolver)
-                    cnodes, casset = _unpack(donor, other, identity)
-                except ValueError as exc:
-                    if "资源包内的 Unity 序列化节点不唯一" not in str(exc):
-                        raise
-                    outcome.update(status="skipped", reason=str(exc))
-                    continue
-                try:
-                    left = _parts(directory, jnodes, jasset, Path(suffix).stem)
-                    right = _parts(other, cnodes, casset, Path(suffix).stem)
-                    if not banner_is_current(suffix, target, donor, jp_digest, cn_digest):
-                        _need(banner_content_pair(left, right) in BANNER_CONTENT_PAIRS.get(suffix, ()),
-                              "两服横幅的像素、纹理属性或精灵网格与已审查的同一期活动图不符")
-                        outcome["pairing"] = "reviewed_content"
-                    serialized = _copy_geometry(left, right)
-                except (ValueError, struct.error) as exc:
-                    outcome.update(status="skipped", reason=str(exc))
+                    if carousel:
+                        decision, reason = _banner_pair(suffix, binding, target, donor, jp_digest, cn_digest, load)
+                        detail.update(decision=decision, reason=reason)
+                        outcome["pairing"] = decision
+                        if retained:
+                            continue
+                        if decision == "identical_pixels":
+                            outcome.update(status="identical", reason=reason)
+                            ready.add(suffix)
+                            continue
+                    left, right = load()
+                    jnodes, jasset = loaded[:2]
+                    serialized = left["data"] if carousel and decision == "event_title_ocr" else _copy_geometry(left, right)
+                except (UnsupportedArtwork, struct.error) as exc:
+                    detail["reason"] = str(exc)
+                    outcome.update(status="skipped", reason=retained or str(exc))
                     continue
                 pixels = right["stream"].read_bytes()
                 if left["stream"].read_bytes() == pixels and left["data"] == serialized:
@@ -342,7 +437,8 @@ def build_textures(jp, cn, stage_files, *, original_path=None, report=None, reta
                 except ValueError as exc:
                     if "超过清单为该资源预留的空间" not in str(exc):
                         raise
-                    fallback = _fit_slot_pixels(suffix, directory / "segment", other / "segment", right, pixels)
+                    fallback = None if carousel and decision == "event_title_ocr" else _fit_slot_pixels(
+                        suffix, directory / "segment", other / "segment", right, pixels)
                     if fallback is None:
                         outcome.update(status="skipped", reason="保留日服类型树及完整像素后超出资源段容量，没有适用的图片回退")
                         continue
@@ -357,7 +453,8 @@ def build_textures(jp, cn, stage_files, *, original_path=None, report=None, reta
                         continue
                     outcome.update(quality)
                 pending.append((layer, suffix, address, path, target, segment, left["dimensions"]))
-                outcome.update(status="replaced", rule="numbered_family" if suffix not in SUFFIXES and suffix not in STANDALONE else "reviewed")
+                outcome.update(status="replaced", rule=("event_title_ocr" if carousel and decision == "event_title_ocr"
+                               else "reviewed" if suffix in SUFFIXES or suffix in STANDALONE else "numbered_family"))
                 ready.add(suffix)
             for group in (TITLE_COMPONENTS, SURVEY_COMPONENTS):
                 if preserved.intersection(group):

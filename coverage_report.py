@@ -21,6 +21,30 @@ def picture_coverage(pictures):
     return text
 
 
+def carousel_rows(pictures, bindings):
+    """Join per-layer artwork outcomes to official carousel configuration, including unmatched references."""
+    from banner_artwork import is_main_banner
+    rows = {}
+    seen = set()
+    for picture in pictures["images"]:
+        path = picture["path"]
+        logical = path.removeprefix("Assets/ResourcesLang/jp/").removeprefix("Assets/ResourcesAssets/")
+        for layer, outcome in picture["layers"].items():
+            binding = bindings.get(layer, {}).get(logical)
+            if binding is None and not is_main_banner(logical):
+                continue
+            rows.setdefault(path, {})[layer] = {"outcome": outcome, "binding": binding}
+            seen.add((logical, layer))
+    for layer, references in bindings.items():
+        for path, binding in references.items():
+            if (path, layer) not in seen:
+                rows.setdefault(path, {})[layer] = {
+                    "outcome": {"status": "missing", "reason": "本地日服图片清单没有解析到此配置引用的图片"},
+                    "binding": binding,
+                }
+    return [{"path": path, "layers": rows[path]} for path in sorted(rows)]
+
+
 def summary(report, plan):
     layer = report["active"]
     v = plan["versions"]["active"]
@@ -68,6 +92,13 @@ def summary(report, plan):
             kind = "静态界面" if edit["kind"] == "static" else "更新提示"
             lines.append(f"- {label}{kind}共 {stat['rows']:,} 键，改写 {stat['changed']:,} 条。")
     pics = report["texture_selection"]
+    for layer, label in (("active", "热更"), ("builtin", "内置")):
+        banners = [row["layers"][layer] for row in report.get("carousel", []) if layer in row["layers"]]
+        if banners:
+            configured = sum(b["binding"] is not None for b in banners)
+            written = sum(b["outcome"]["status"] == "replaced" for b in banners)
+            lines.append(f"- {label}层轮播广告共检查 {len(banners)} 个路径，其中 {configured} 个有本地投放配置记录，"
+                         f"{written} 个写入。可在明细中搜索“轮播广告”查看每张图的处理结果。")
     lines += [f"- {picture_coverage(pics)}检查清单共 {pics['candidate_images']} 个，包含同图、装饰和未能适配的项目。",
               f"- 已换入 {report['unique_atlas_labels']} 个图集字标。",
               f"- 本次写入 {len(report['media'])} 段剧情视频，另有 {len(report['media_selection']['skipped'])} 段保留日服画面。"]

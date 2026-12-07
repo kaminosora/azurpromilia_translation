@@ -28,7 +28,8 @@ MODULES = ("full_translation.py", "gameplay.py", "gametables.py", "local_catalog
            "graphics_textures.py", "graphics_reviewed.py", "graphics_prefabs.py", "graphics_atlases.py",
            "game_fonts.py", "translate.py", "extra_words.py", "reviewed_equivalents.py", "graphics_fitted_titles.py",
            "coverage_report.py", "graphics_atlas_fit.py", "version_preflight.py",
-           "prefab_text_sources.py", "prefab_text_sources.ps1")
+           "prefab_text_sources.py", "prefab_text_sources.ps1", "banner_artwork.py", "banner_ocr.ps1",
+           "banner_catalog_binding.py")
 
 
 def ui_pack_inventory(root):
@@ -47,6 +48,7 @@ def ui_pack_inventory(root):
 
 
 def fingerprint(regions, mode="cautious"):
+    from banner_artwork import ocr_cache_identity
     if mode not in gameplay.MODES:
         raise ValueError(f"未知文本模式：{mode}")
     inputs = {}
@@ -62,6 +64,7 @@ def fingerprint(regions, mode="cautious"):
         inputs[region] = data
     engine = {name: local_catalog.digest(PROJECT / name) for name in MODULES if name != "full_translation.py"}
     engine["runtime_verified_originals"] = native_install.RUNTIME_VERIFIED_ORIGINALS
+    engine["banner_ocr_models"] = ocr_cache_identity()
     tree = ast.parse((PROJECT / "full_translation.py").read_bytes())
     tree.body = [node for node in tree.body if not (isinstance(node, ast.FunctionDef) and node.name in ("main", "describe"))]
     engine["full_translation.py"] = sha(ast.dump(tree).encode())
@@ -95,6 +98,7 @@ def runtime_retained_packs(jp):
 
 
 def build_stage(regions, destination, temp, inputs, mode="cautious"):
+    from banner_catalog_binding import read_banner_bindings
     from prefab_text_sources import read_prefab_sources
     from static_ui import build_static_ui
     from graphics_media import build_story_videos
@@ -111,6 +115,7 @@ def build_stage(regions, destination, temp, inputs, mode="cautious"):
     entries = []
     report = {}
     table_translations = {}
+    banner_bindings = {}
     for layer in ("active", "builtin"):
         layer_dir = temp / layer
         print(f"正在核对{('热更' if layer == 'active' else '内置')}层原版语言资源…", flush=True)
@@ -123,6 +128,7 @@ def build_stage(regions, destination, temp, inputs, mode="cautious"):
             report[layer] = {"skipped": "此层主表未落盘", "JP_missing": bool(jp_meta["table"].get("missing")),
                              "CN_missing": bool(cn_meta["table"].get("missing"))}
             continue
+        banner_bindings[layer] = read_banner_bindings(layer_dir / "JP", layer_dir / "CN")
         result = layer_dir / "translated"
         retained = destination / f"retained-{layer}.jsonl"
         relaxed = destination / f"relaxed-{layer}.jsonl" if mode == "relaxed" else None
@@ -165,7 +171,7 @@ def build_stage(regions, destination, temp, inputs, mode="cautious"):
                                                       table_translations=table_translations, retained_packs=retained_packs,
                                                       prefab_reader=read_prefab_sources)),
                  ("textures", lambda: build_textures(jp, cn, files, report=report["texture_selection"],
-                                                    retained_packs=retained_packs)),
+                                                      retained_packs=retained_packs, banner_bindings=banner_bindings)),
                  ("prefabs", lambda: build_prefabs(jp, cn, files, report["prefab_selection"],
                                                   retained_packs=retained_packs)),
                  ("atlases", lambda: build_atlases(jp, cn, files, report=report["atlas_selection"],
@@ -195,6 +201,8 @@ def build_stage(regions, destination, temp, inputs, mode="cautious"):
                 entries.append(item)
                 by_path[path] = item
     update_picture_report(report)
+    from coverage_report import carousel_rows
+    report["carousel"] = carousel_rows(report["texture_selection"], banner_bindings)
     atlas_labels = {(name, key) for selection in (report["atlas_selection"], report["atlas_fit_selection"])
                    for name, layers in selection["layers"].items() for labels in layers.values()
                    for key, status in labels.items() if status == "replaced"}

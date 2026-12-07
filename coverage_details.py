@@ -315,7 +315,30 @@ def resource_rows(report, versions=None, ui_values=None):
     for category, desc in (("missing_chs", "日服 SDK 简中词典缺项"), ("token_mismatch", "两种语言的格式参数不同")):
         for key in sdk.get(category, []):
             add("账号 SDK", key, desc, "内置")
+    carousel = report.get("carousel", [])
+    carousel_paths = {row["path"] for row in carousel}
+    banner_status = {"replaced": "已写入中文图", "identical": "两服原图相同", "skipped": "保留日服原图",
+                     "missing": "配置引用的本地图未找到", "unreviewed": "画面对应关系待确认", "reviewed": "已核对并保留"}
+    for row in carousel:
+        for layer, entry in row["layers"].items():
+            outcome, binding = entry["outcome"], entry["binding"]
+            lines = [banner_status.get(outcome["status"], outcome["status"])]
+            if outcome.get("reason"):
+                lines.append(outcome["reason"])
+            decision = outcome.get("carousel", {}).get("reason")
+            if decision and decision not in lines:
+                lines.append(decision)
+            if binding:
+                titles = " / ".join(t for t in (binding.get("jp_title"), binding.get("cn_title")) if t)
+                if titles:
+                    lines.append("投放标题　" + titles)
+                lines.append(binding.get("reason") or "本层本地轮播配置包含此项")
+            else:
+                lines.append("从轮播图片目录发现，本层本地配置未提供可核实的投放记录")
+            add("轮播广告", row["path"], "。".join(lines), layer)
     for item in report.get("texture_selection", {}).get("images", []):
+        if item["path"] in carousel_paths:
+            continue
         for layer, outcome in item["layers"].items():
             if outcome["status"] == "replaced":
                 continue

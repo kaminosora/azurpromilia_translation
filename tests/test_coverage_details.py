@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from coverage_details import FILENAME, resource_rows, staged_ui_values, write_details
-from coverage_report import picture_coverage, summary
+from coverage_report import carousel_rows, picture_coverage, summary
 
 
 class ParsedReport(HTMLParser):
@@ -42,6 +42,22 @@ class ParsedReport(HTMLParser):
 
 
 class CoverageDetailsTest(unittest.TestCase):
+    def test_carousel_includes_new_slots_and_unresolved_configuration(self):
+        suffix = "UI/Texture/MainBanner/tex_main_banner_999912.png"
+        elsewhere = "UI/Texture/FutureEvent/carousel_title.png"
+        picture = {"path": "Assets/ResourcesLang/jp/" + suffix,
+                   "layers": {"active": {"status": "skipped", "reason": "日服热更包保留"},
+                              "builtin": {"status": "replaced"}}}
+        banner = {"reason": "两服指向同一个活动"}
+        rows = carousel_rows({"images": [picture]}, {"active": {suffix: banner, elsewhere: banner}})
+        self.assertEqual(len(rows), 2)
+        outside = next(row for row in rows if row["path"] == elsewhere)
+        self.assertEqual(outside["layers"]["active"]["outcome"]["status"], "missing")
+        items = resource_rows({"carousel": rows, "texture_selection": {"images": [picture]}})
+        self.assertEqual(len(items), 3)
+        self.assertTrue(all(item["kind"] == "轮播广告" for item in items))
+        self.assertTrue(any("已写入中文图" in item["detail"] and item["layer"] == "内置" for item in items))
+
     def test_fixed_text_candidates_and_images_show_which_layer_was_retained(self):
         jp, cn = 'キャンセル', '取消'
         kept = {"layer": "active", "kind": "static", "available_text": [{"key": "625FB26B", "jp": jp, "cn": cn}]}
