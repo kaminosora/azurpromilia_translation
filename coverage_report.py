@@ -7,6 +7,20 @@ def mode_label(mode):
     return {"cautious": "谨慎模式", "relaxed": "宽松模式"}[mode]
 
 
+def picture_coverage(pictures):
+    counts = pictures.get("by_layer_counts", {})
+    if "active" not in counts or "builtin" not in counts:
+        return f"地区图片中有 {pictures.get('counts', {}).get('replaced', 0)} 个路径至少在一层写入。"
+    partial = sum(row["layers"].get("builtin", {}).get("status") == "replaced" and
+                  row["layers"].get("active", {}).get("status") == "skipped"
+                  for row in pictures.get("images", []))
+    text = (f"地区图片写入情况：热更层 {counts['active'].get('replaced', 0)} 个路径，"
+            f"内置层 {counts['builtin'].get('replaced', 0)} 个路径。")
+    if partial:
+        text += f"其中 {partial} 个路径仅内置层已写入，热更同名图片保留日服原图。"
+    return text
+
+
 def summary(report, plan):
     layer = report["active"]
     v = plan["versions"]["active"]
@@ -45,15 +59,16 @@ def summary(report, plan):
             for kept in part["preserved"]:
                 layer_label = "热更" if kept["layer"] == "active" else "内置"
                 kind_label = "静态界面文字" if kept["kind"] == "static" else "启动提示"
-                lines.append(f"- {layer_label}{kind_label}保留日服原文。{part['skipped']}")
+                candidates = kept.get('available_text')
+                lookup = f" 明细可查 {len(candidates):,} 条有中文候选的原文。" if candidates else ""
+                lines.append(f"- {layer_label}{kind_label}保留日服原文。{part['skipped']}{lookup}")
         for edit in part["edits"]:
             stat = edit["stats"]
             label = "内置" if edit["layer"] == "builtin" else "热更"
             kind = "静态界面" if edit["kind"] == "static" else "更新提示"
             lines.append(f"- {label}{kind}共 {stat['rows']:,} 键，改写 {stat['changed']:,} 条。")
     pics = report["texture_selection"]
-    lines += [f"- 已处理 {pics['counts'].get('replaced',0)} 个地区图片路径。"
-              f"检查清单共 {pics['candidate_images']} 个，包含同图、装饰和未能适配的项目。",
+    lines += [f"- {picture_coverage(pics)}检查清单共 {pics['candidate_images']} 个，包含同图、装饰和未能适配的项目。",
               f"- 已换入 {report['unique_atlas_labels']} 个图集字标。",
               f"- 本次写入 {len(report['media'])} 段剧情视频，另有 {len(report['media_selection']['skipped'])} 段保留日服画面。"]
     for part in report["fonts"]:

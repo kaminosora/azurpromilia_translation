@@ -17,7 +17,7 @@ import zipfile
 
 from graphics_atlases import _atlas, _require, _vacant_offset
 from graphics_textures import _locate
-from static_ui import _checked, _repack, _unpack, _unpack_segment
+from static_ui import _checked, _fs_header, _repack, _unpack, _unpack_segment
 
 
 LABELS = {
@@ -350,6 +350,38 @@ def _unpack_prior(segment, folder):
     return _unpack_segment(segment[:size],folder)
 
 
+_MULTITEAM_JP_SEGMENTS = {
+    "0db6f328738e17356db2a3823f3f0607844c7954f7029595eba4be1e145779a1",
+    "6329732df7967037d0ae119e65bb7c9fc4ec18fb1340d0226014166561495417",
+}
+_MULTITEAM_CN_SEGMENT = "a266b3d0e0e9f24821384cc9eadd830ddcf1bc87cd866251c65ba43f875178d7"
+
+
+def _compact_team_labels(atlas, changes, directory, nodes, donor_dir, budget):
+    """Try a lossless LZMA encoding suited to this reviewed atlas's 16-byte BC3 blocks."""
+    if atlas != "MultipleTeam" or set(changes) != set(LABELS[atlas]):
+        return None
+    original = (directory / "segment").read_bytes()
+    if (hashlib.sha256(original).hexdigest() not in _MULTITEAM_JP_SEGMENTS or
+            hashlib.sha256((donor_dir / "segment").read_bytes()).hexdigest() != _MULTITEAM_CN_SEGMENT):
+        return None
+    payloads = [(directory / f"{node['index']}.node").read_bytes() for node in nodes]
+    plain = b"".join(payloads)
+    options = dict(id=lzma.FILTER_LZMA1, dict_size=1 << 20, lc=0, lp=4, pb=4,
+                   mf=lzma.MF_BT2, nice_len=192, depth=160)
+    properties = (options["pb"] * 5 + options["lp"]) * 9 + options["lc"]
+    body = struct.pack("<BI", properties, options["dict_size"]) + lzma.compress(
+        plain, format=lzma.FORMAT_RAW, filters=[options])
+    result = _fs_header(original, nodes, directory, [{"u": len(plain), "c": len(body), "f": 1}], body)
+    if len(result) > budget:
+        return None
+    verify = directory / "verify-team-labels"
+    recovered, _ = _unpack_prior(result, verify)
+    _require(recovered == nodes and all((verify / f"{n['index']}.node").read_bytes() == payload
+                                        for n, payload in zip(nodes, payloads)), "多人编队图集逐节点回读失败")
+    return result
+
+
 def _write_position(serialized, moved):
     struct.pack_into("<2f",serialized,moved.position+48,*moved.rect[:2])
     struct.pack_into("<2f",serialized,moved.position+72,*moved.atlas_offset)
@@ -456,8 +488,10 @@ def build_atlas_fit(jp,cn,stage_files,*,previous=(),report=None,original_path=No
                 except ValueError as exc:
                     if "超过清单为该资源预留的空间" not in str(exc):
                         raise
-                    status.update({key:"重建后超出资源段容量" for key in changes})
-                    continue
+                    packed = _compact_team_labels(name, changes, jdir, jnodes, cdir, slot)
+                    if packed is None:
+                        status.update({key:"重建后超出资源段容量" for key in changes})
+                        continue
                 dest.parent.mkdir(parents=True,exist_ok=True)
                 final=current[:off]+packed.ljust(slot,b"\0")+current[off+slot:]
                 dest.write_bytes(final)

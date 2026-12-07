@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from coverage_details import FILENAME, resource_rows, staged_ui_values, write_details
-from coverage_report import summary
+from coverage_report import picture_coverage, summary
 
 
 class ParsedReport(HTMLParser):
@@ -42,6 +42,25 @@ class ParsedReport(HTMLParser):
 
 
 class CoverageDetailsTest(unittest.TestCase):
+    def test_fixed_text_candidates_and_images_show_which_layer_was_retained(self):
+        jp, cn = 'キャンセル', '取消'
+        kept = {"layer": "active", "kind": "static", "available_text": [{"key": "625FB26B", "jp": jp, "cn": cn}]}
+        pics = {"by_layer_counts": {"active": {"replaced": 2}, "builtin": {"replaced": 3}},
+                "images": [{"path": "start.png", "layers": {"active": {"status": "skipped", "reason": "原包保留"},
+                                                        "builtin": {"status": "replaced"}}}]}
+        report = {"static_ui": [{"relative_path": "game.r", "skipped": "保护原件", "edits": [], "preserved": [kept]}],
+                  "texture_selection": pics}
+        rows = {r['key']: r for r in resource_rows(report)}
+        self.assertEqual(rows['625FB26B']['layer'], '热更')
+        self.assertEqual(rows['625FB26B']['kind'], '固定文案对照')
+        self.assertIn(jp, rows['625FB26B']['detail'])
+        self.assertIn(cn, rows['625FB26B']['detail'])
+        self.assertIn('未写入此层', rows['625FB26B']['detail'])
+        self.assertIn('内置层', rows['start.png']['detail'])
+        self.assertIn('1 个路径仅内置层', picture_coverage(pics))
+        del kept['available_text']
+        self.assertNotIn('625FB26B', {r['key'] for r in resource_rows(report)})
+
     def test_rows_links_csp_and_idempotent_output(self):
         with tempfile.TemporaryDirectory() as temp:
             cache = Path(temp)

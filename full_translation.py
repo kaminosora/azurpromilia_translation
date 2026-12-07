@@ -234,7 +234,7 @@ def cached_stage(regions, cache, build_allowed=True, *, mode="cautious"):
 
 
 def describe(stage):
-    from coverage_report import mode_label
+    from coverage_report import mode_label, picture_coverage
     report = json.loads((stage / "report.json").read_bytes())
     plan = json.loads((stage / "plan.json").read_bytes())
     print(f"文本替换条件：{mode_label(plan.get('mode'))}")
@@ -265,9 +265,10 @@ def describe(stage):
     print(f"已生成 {len(plan['entries'])} 个游戏资源文件。详细逐表统计：{stage / 'report.json'}")
     if (stage / "coverage.md").is_file():
         print(f"本次覆盖摘要：{stage / 'coverage.md'}")
-    pictures = report.get("texture_selection", {}).get("counts", {}).get("replaced", 0)
     labels = report.get("unique_atlas_labels", report.get("atlas_selection", {}).get("changed", 0))
-    print(f"已处理 {pictures} 个地区图片路径、图集内另有 {labels} 个字标，"
+    if "texture_selection" in report:
+        print(picture_coverage(report["texture_selection"]))
+    print(f"已处理图集内 {labels} 个字标，"
           f"以及 {len(report['media'])} 段本地化剧情视频。")
     for part in report["fonts"]:
         f = part["stats"]

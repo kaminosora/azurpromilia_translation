@@ -154,24 +154,32 @@ def _safe_source(original, candidate):
     return True
 
 
-def _translate_static(jp, cn, font_chars=None, *, table_translations=None):
-    base, record, start, size, first, rows = _static_table(jp)
-    chinese = _static_table(cn)[-1]
+def _source_key(value):
+    return hashlib.md5(value.encode("utf-8")).hexdigest()[:8].upper()
+
+
+def _static_choices(rows, chinese, table_translations, peer_translations=None):
     stats = {"rows": len(rows), "from_cn": 0, "from_jp_embedded": 0, "from_cn_gameplay": 0,
-             "changed": 0, "empty_jp": 0, "untranslated": []}
+             "from_verified_layer": 0, "changed": 0, "empty_jp": 0, "untranslated": []}
     translations = {}
-    data = bytearray(jp[start:first])
     for key, original in rows.items():
         value = original
         expected = signature(original)
         # A missing UI key can sometimes be verified independently against an
         # unambiguous official same-row translation and the UI's own text hash.
         paired = table_translations.get(original) if table_translations and key not in chinese else None
-        if paired and (hashlib.md5(paired.encode("utf-8")).hexdigest()[:8].upper() != key or
+        if paired and (_source_key(paired) != key or
                        classify(original, paired) not in ("translated", "identical")):
             paired = None
+        # The JP wording for a static key may differ across installed layers.
+        # A peer supplies only independently accepted rows with this exact content key.
+        peer = peer_translations.get(key) if peer_translations and key not in chinese else None
+        if peer and (_source_key(peer) != key or classify(original, peer) not in ("translated", "identical")
+                     or (table_translations is not None and original in table_translations
+                         and table_translations[original] is None)):
+            peer = None
         for source, candidate in (("from_cn", chinese.get(key)), ("from_jp_embedded", _embedded_source(key, original)),
-                                  ("from_cn_gameplay", paired)):
+                                  ("from_cn_gameplay", paired), ("from_verified_layer", peer)):
             if candidate is None or (not candidate.strip() and original.strip()):
                 continue
             candidate = _keep_color_syntax(candidate, original)
@@ -187,6 +195,14 @@ def _translate_static(jp, cn, font_chars=None, *, table_translations=None):
                 stats["empty_jp"] += 1
         stats["changed"] += value != original
         translations[key] = value
+    return translations, stats
+
+
+def _translate_static(jp, cn, font_chars=None, *, table_translations=None, peer_translations=None):
+    base, record, start, size, first, rows = _static_table(jp)
+    translations, stats = _static_choices(rows, _static_table(cn)[-1], table_translations, peer_translations)
+    data = bytearray(jp[start:first])
+    for key, value in translations.items():
         data.extend(_aligned_string(key))
         data.extend(_aligned_string(value))
     out = bytearray(jp)
@@ -208,15 +224,19 @@ def _translate_static(jp, cn, font_chars=None, *, table_translations=None):
     return result, stats
 
 
-def _unpack(item, directory, original_path):
-    directory.mkdir()
+def _checked_segment(item, original_path):
     path = original_path(Path(item["path"]).resolve())
     raw = _checked(path, item["size"], item["crc"])
     off, size = item["offset"], item["slot"]
     segment = raw[off:off + size]
     if len(segment) != size or zlib.crc32(segment) != item["slot_crc"]:
         raise ValueError("UnityFS 段与官方清单不符")
-    return _unpack_segment(segment, directory)
+    return segment
+
+
+def _unpack(item, directory, original_path):
+    directory.mkdir()
+    return _unpack_segment(_checked_segment(item, original_path), directory)
 
 
 def _unpack_segment(segment, directory):
@@ -282,6 +302,42 @@ def _repack(directory, nodes, budget):
     return result
 
 
+def _separate_static_segments(left, right, original_path):
+    first, second = (Path(original_path(Path(item["path"]).resolve())) for item in (left, right))
+    if first != second and not (first.is_file() and second.is_file() and first.samefile(second)):
+        return True
+    return left["offset"] + left["slot"] <= right["offset"] or right["offset"] + right["slot"] <= left["offset"]
+
+
+def _inspect_static_sources(target, donor, folder, original_path, table_translations):
+    if donor is None:
+        return {"available_text_warning": "国服对应静态文字表缺失，未生成逐键对照"}, {}
+    # Original size, pack CRC and segment CRC must still agree with each manifest.
+    # A new serialization layout may prevent the optional read-only preview.
+    try:
+        segments = (_checked_segment(target, original_path), _checked_segment(donor, lambda path: path))
+    except FileNotFoundError:
+        return {"available_text_warning": "对照使用的原版资源未落盘，未生成逐键对照"}, {}
+    folder.mkdir()
+    try:
+        tables = []
+        for region, segment in zip(("JP", "CN"), segments):
+            directory = folder / region
+            directory.mkdir()
+            _, serialized = _unpack_segment(segment, directory)
+            tables.append(_static_table(serialized.read_bytes())[-1])
+        originals, chinese = tables
+        values, stats = _static_choices(originals, chinese, table_translations)
+    except (ValueError, struct.error) as exc:
+        return {"available_text_warning": f"原版文件已校验，当前读取器无法生成逐键对照：{exc}"}, {}
+    preview = [{"key": key, "jp": originals[key], "cn": value} for key, value in values.items()
+               if value != originals[key]]
+    rejected = set(stats["untranslated"])
+    verified = {key: value for key, value in values.items()
+                if key not in rejected and value.strip() and _source_key(value) == key}
+    return {"available_text": preview}, verified
+
+
 def build_static_ui(jp: Path, cn: Path, stage_files: Path, *, original_path=None, font_chars=None, table_translations=None,
                     retained_packs=None):
     """Write verified full packs below stage_files and return per-pack receipts."""
@@ -294,6 +350,8 @@ def build_static_ui(jp: Path, cn: Path, stage_files: Path, *, original_path=None
     stage.mkdir(parents=True, exist_ok=True)
     output = {}
     discovered = {}
+    retained_details = {}
+    active_candidates = {}
     with tempfile.TemporaryDirectory(prefix="azp-static-ui-") as work:
         root = Path(work)
         for layer in ("builtin", "active"):
@@ -302,13 +360,29 @@ def build_static_ui(jp: Path, cn: Path, stage_files: Path, *, original_path=None
             targets = discovered["JP", layer]
             if "static" not in targets or (layer == "builtin" and "startup" not in targets):
                 raise ValueError(f"日服 {layer} 缺少可定位的界面文字资源")
+        separate = _separate_static_segments(discovered["JP", "active"]["static"],
+                                              discovered["JP", "builtin"]["static"], src_path)
+        for layer in ("builtin", "active"):
+            static = discovered["JP", layer]["static"]
+            retained = retained_packs and Path(static["path"]).resolve().relative_to(jp).as_posix() in retained_packs
+            if retained or (layer == "active" and separate):
+                donor = discovered["CN", layer].get("static") or discovered["CN", "builtin"].get("static")
+                detail, candidates = _inspect_static_sources(
+                    static, donor, root / f"preview-{layer}", src_path, table_translations)
+                if retained:
+                    retained_details[layer] = detail
+                if layer == "active" and separate:
+                    active_candidates = candidates
+        for layer in ("builtin", "active"):
+            targets = discovered["JP", layer]
             for kind, target in targets.items():
                 path = Path(target["path"]).resolve()
                 relative = path.relative_to(jp).as_posix()
                 if retained_packs and relative in retained_packs:
                     part = output.setdefault(relative, {"relative_path": relative, "edits": [],
                                                        "skipped": retained_packs[relative], "preserved": []})
-                    part["preserved"].append({"layer": layer, "kind": kind})
+                    extra = retained_details[layer] if kind == "static" else {}
+                    part["preserved"].append({"layer": layer, "kind": kind, **extra})
                     continue
                 baseline = src_path(path)
                 existing = output.get(relative)
@@ -336,7 +410,8 @@ def build_static_ui(jp: Path, cn: Path, stage_files: Path, *, original_path=None
                             font_chars.update(row[column])
                 else:
                     translated, stats = _translate_static(jp_node.read_bytes(), cn_node.read_bytes(), font_chars,
-                                                          table_translations=table_translations)
+                                                          table_translations=table_translations,
+                                                          peer_translations=active_candidates if layer == "builtin" else None)
                 jp_node.write_bytes(translated)
                 replacement = _repack(workdir, nodes, target["slot"])
                 pack = _checked(baseline, target["size"], target["crc"])

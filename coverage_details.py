@@ -104,24 +104,31 @@ function node(tag, text, className) {
 }
 function option(select, value, name) { select.add(new Option(name, value)); }
 const otherType=q("resource-type"), otherSearch=q("resource-query");
+const limit=40;
+let resourcePage=0;
 option(otherType,"","全部资源类型");
 for (const kind of new Set(source.resources.map(r=>r.kind))) option(otherType,kind,kind);
 function showResources() {
   const word=otherSearch.value.trim().toLowerCase(), fragment=document.createDocumentFragment();
-  let count=0;
-  for (const item of source.resources) {
-    if ((otherType.value && item.kind!==otherType.value) ||
-        (word && ![item.key,item.detail,item.kind,item.layer].some(s=>s.toLowerCase().includes(word)))) continue;
-    count++;
+  const found=source.resources.filter(item=>(!otherType.value || item.kind===otherType.value) &&
+      (!word || [item.key,item.detail,item.kind,item.layer].some(s=>s.toLowerCase().includes(word))));
+  for (const item of found.slice(resourcePage*limit,(resourcePage+1)*limit)) {
     const tr=node("tr"), identity=node("td");
     identity.append(node("strong",item.kind),node("code",item.layer));
     tr.append(identity,node("td",item.key,"original"),node("td",item.detail,"original"));
     fragment.append(tr);
   }
   q("resource-body").replaceChildren(fragment);
-  q("resource-count").textContent = "当前筛选 " + num(count) + " 项";
+  const pages=Math.ceil(found.length/limit);
+  q("resource-count").textContent = "当前筛选 " + num(found.length) + " 项" +
+      (pages ? "　·　第 " + (resourcePage+1) + " / " + pages + " 页" : "");
+  q("resource-prev").disabled=resourcePage===0; q("resource-next").disabled=resourcePage+1>=pages;
 }
-otherType.addEventListener("change",showResources); otherSearch.addEventListener("input",showResources); showResources();
+function filterResources() { resourcePage=0; showResources(); }
+otherType.addEventListener("change",filterResources); otherSearch.addEventListener("input",filterResources);
+q("resource-prev").addEventListener("click",()=>{resourcePage--;showResources();});
+q("resource-next").addEventListener("click",()=>{resourcePage++;showResources();});
+showResources();
 const view=q("view"), reason=q("reason"), table=q("table"), search=q("query");
 const extraReasons={number_mismatch:"放宽数字检查", format_mismatch:"放宽格式或参数检查"};
 option(view, "retained", "保留日文");
@@ -131,7 +138,6 @@ if (source.mode === "relaxed") {
 } else {
   view.closest("label").hidden = true;
 }
-const limit=40;
 let rows=[], matched=[], page=0;
 function changeView() {
   const extra = view.value === "relaxed";
@@ -275,6 +281,11 @@ def resource_rows(report, versions=None, ui_values=None):
         for kept in part.get("preserved", []):
             kind = "静态界面" if kept["kind"] == "static" else "更新提示"
             add(kind, part["relative_path"], part["skipped"], kept["layer"])
+            for row in kept.get("available_text", []):
+                detail = f"保留的日文　{row['jp']}\n可匹配的中文（未写入此层）　{row['cn']}"
+                add("固定文案对照", row["key"], detail, kept["layer"])
+            if kept.get("available_text_warning"):
+                add(kind, part["relative_path"], kept["available_text_warning"], kept["layer"])
         for edit in part["edits"]:
             for key in edit["stats"].get("untranslated", []):
                 kind = "静态界面" if edit["kind"] == "static" else "更新提示"
@@ -294,6 +305,8 @@ def resource_rows(report, versions=None, ui_values=None):
             if outcome["status"] == "replaced":
                 continue
             detail = outcome.get("reason") or ("目标像素原本相同" if outcome["status"] == "identical" else outcome["status"])
+            if layer == "active" and outcome["status"] == "skipped" and item["layers"].get("builtin", {}).get("status") == "replaced":
+                detail += " 内置层的同名图片已写入中文。"
             add("地区图片", item["path"], detail, layer)
     sprites = {}
     for section in ("atlas_selection", "atlas_fit_selection"):
@@ -382,10 +395,11 @@ def write_details(stage, output=None):
 <label class="view-choice"{'' if mode == 'relaxed' else ' hidden'}>查看记录<select id="view"></select></label>
 <details class="panel"><summary id="summary-title">按表查看数量</summary><div class="tablewrap">
 <table class="summarytable"><thead><tr><th>内容与原始表名</th><th>数字差异</th><th>格式差异</th><th id="summary-other">其他保留行</th></tr></thead><tbody id="summary-body"></tbody></table></div></details>
-<details class="panel"><summary>查看静态界面、账号、图片与视频的保留项</summary>
-<p class="muted">此处按键或资源路径定位。地区图片也包含已确认相同的素材和装饰图。图集列表列出构建中保留的字标及当前版本已有的人工核对记录。</p>
-<div class="filters"><label>资源类型<select id="resource-type"></select></label><label>查找资源<input type="search" id="resource-query" placeholder="键、图集名、路径或保留原因"></label></div>
-<p id="resource-count" role="status"></p><div class="tablewrap"><table class="rows"><thead><tr><th>资源类型 / 层</th><th>键或资源名称</th><th>构建记录</th></tr></thead><tbody id="resource-body"></tbody></table></div></details>
+<details class="panel"><summary>查看固定文案对照、图片与其他保留项</summary>
+<p class="muted">用界面上的日文、中文、资源键或图片名搜索。记录中的“热更”和“内置”是两份独立资源，同一界面在游戏中取用哪一份需实际确认。</p>
+<div class="filters"><label>资源类型<select id="resource-type"></select></label><label>查找资源<input type="search" id="resource-query" placeholder="日文、中文、键、图片名或保留原因"></label></div>
+<div class="pages"><span id="resource-count" role="status"></span><div><button id="resource-prev" type="button">上一页</button><button id="resource-next" type="button">下一页</button></div></div>
+<div class="tablewrap"><table class="rows"><thead><tr><th>资源类型 / 层</th><th>键或资源名称</th><th>构建记录</th></tr></thead><tbody id="resource-body"></tbody></table></div></details>
 <section class="panel" id="results" aria-label="逐行对照"><div class="filters">
 <label>原因<select id="reason"></select></label><label>语言表<select id="table"></select></label>
 <label>搜索<input id="query" type="search" placeholder="日文、中文、表名或完整行号"></label></div>

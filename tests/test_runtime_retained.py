@@ -39,8 +39,9 @@ class RuntimeRetainedTests(unittest.TestCase):
 
     def test_ui_and_textures_on_same_pack_stay_original_and_appear_in_details(self):
         retained = build.runtime_retained_packs(self.jp)
-        source = {"path": self.target}
-        with patch.object(static_ui, "_locations", return_value={"static": source, "startup": source}):
+        source = {"path": self.target, "offset": 0, "slot": self.target.stat().st_size}
+        with patch.object(static_ui, "_locations", return_value={"static": source, "startup": source}), \
+             patch.object(static_ui, "_inspect_static_sources", return_value=({"available_text": []}, {})):
             static = static_ui.build_static_ui(self.jp, self.cn, self.stage, retained_packs=retained)
         self.assertEqual(static[0]["edits"], [])
         suffix = sorted(images.TITLE_COMPONENTS)[0]
