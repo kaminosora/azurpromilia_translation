@@ -17,15 +17,19 @@ class TestBackend:
         self.paths = {"cn": "CN", "jp": "JP", "launcher": ""}
         self.commands = []
         self.mode = "cautious"
+        self.pack_policy = "auto"
         self.source = "local"
         self.command_settings = []
         self.script = "print('已完成测试', flush=True)"
 
     def load_settings(self):
-        return {**self.paths, "mode": self.mode, "source": self.source}
+        return {**self.paths, "mode": self.mode, "source": self.source, "pack_policy": self.pack_policy}
 
     def save_mode(self, value):
         self.mode = value
+
+    def save_pack_policy(self, value):
+        self.pack_policy = value
 
     def save_source(self, value):
         self.source = value
@@ -156,6 +160,20 @@ class DesktopWindowTest(unittest.TestCase):
         self.app.show("tools")
         cautious[1].invoke()
         self.assertEqual(self.backend.mode, "cautious")
+
+    def test_pack_policy_propagates_to_both_pages_and_run_settings(self):
+        conservative = [c for c in self.app.controls if c.winfo_class() == "TRadiobutton"
+                        and c.cget("value") == "conservative"]
+        self.assertEqual(len(conservative), 2)
+        conservative[0].invoke()
+        self.assertEqual(self.backend.pack_policy, "conservative")
+        self.assertEqual(self.backend.mode, "cautious")
+        self.assertTrue(all(c.instate(["selected"]) for c in conservative))
+        self.app.show("tools")
+        self.button("plan").invoke()
+        self.wait()
+        self.assertEqual(self.backend.command_settings[-1]["pack_policy"], "conservative")
+        self.assertIn("日服原件", self.app.mode_hint.get())
 
     def test_startup_never_silently_switches_a_saved_installation(self):
         self.backend.detect_settings = lambda paths, **options: dict(paths, jp="OTHER", launcher="OTHER_LAUNCHER")

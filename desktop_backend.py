@@ -3,7 +3,8 @@
 from pathlib import Path
 import sys
 
-from paths_config import NEEDS_BOTH, detect_settings, load_settings, save_mode, save_settings, save_source, validate_settings
+from paths_config import (NEEDS_BOTH, detect_settings, load_settings, save_mode, save_pack_policy,
+                          save_settings, save_source, validate_settings)
 from translate import PROJECT
 
 
@@ -24,6 +25,7 @@ def command(action, settings):
             argv.extend(["--" + name, str(paths[name])])
     if action in ("plan", "details", "apply", "finish-update", "play"):
         argv.extend(["--mode", settings.get("mode", "cautious")])
+        argv.extend(["--pack-policy", settings.get("pack_policy", "auto")])
     if action in NEEDS_BOTH:
         argv.extend(["--source", settings.get("source", "local")])
     keys = []

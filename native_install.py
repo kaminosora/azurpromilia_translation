@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 from translate import DEFAULTS, PROJECT, atomic_write, closed_game, data_dir, exclusive
 from version_preflight import download_snapshot, ensure_no_target_downloads, file_stamp, selected_manifest
@@ -22,20 +23,6 @@ RESOURCE = re.compile(rf"(?:StreamingAssets/\.res/(?P<builtin>{PKG})/{BUNDLE}|\.
 MANIFEST = re.compile(rf"(?:StreamingAssets/\.res/{PKG}|\.res/{PKG}/ManifestFiles)/[A-Za-z0-9_.-]+\.(?:bytes|hash|version|json)")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 CLIENT_METADATA = {"../manifest.json", "../UnityPlayer.dll"}
-
-# JP logs show a sprite load failure followed by CRC verification and removal of
-# the old translated pack. A normal successful load's CRC policy is unknown.
-RUNTIME_VERIFIED_ORIGINALS = {
-    ".res/default_package/BundleFiles/qdfevq5hs3qgubrgdwoyua.r":
-        "f4f0fc7598c91ee19dcb78db6553374afb9776969182bf3a4369c529e69a8061",
-}
-
-
-def requires_official_bytes(path, original_sha256):
-    normalized = str(path).replace("\\", "/").casefold()
-    return any(name.casefold() == normalized and baseline == original_sha256
-               for name, baseline in RUNTIME_VERIFIED_ORIGINALS.items())
-
 
 class CatalogChanged(ValueError):
     """The local revision marker and its published catalog no longer agree."""
@@ -326,7 +313,8 @@ class NativeInstallation:
         for item in files:
             counts[item["status"]] = counts.get(item["status"], 0) + 1
         return {"phase": receipt["phase"], "mode": receipt.get("mode"), "same_version": self.same_version(receipt),
-                "versions": receipt.get("versions"), "files": files, "counts": counts}
+                "pack_policy": receipt.get("pack_policy"), "versions": receipt.get("versions"),
+                "files": files, "counts": counts}
 
     def check_old_version(self, old, planned_originals):
         residual = [row["path"] for row in self.inspect_files(old, backups=False)
@@ -410,6 +398,12 @@ class NativeInstallation:
         r = self.load()
         if not r:
             return {"action": "no_backup", "files": 0}
+        if r["phase"] == "installed":
+            from pack_incidents import read_incidents
+            try:
+                read_incidents(self.jp, self.state)
+            except (ValueError, OSError) as exc:
+                print(f"本机加载故障记录暂不可用，继续核对原件备份：{exc}", flush=True)
         if not self.same_version(r):
             files = self.inspect_files(r, backups=False)
             remaining = [f["path"] for f in files if f["status"] in ("patched", "previous_patch")]
@@ -482,16 +476,15 @@ class NativeInstallation:
         self.journal(r)
         return {"action": "restored" if pending else "official", "files": len(pending)}
 
-    def apply(self, stage):
+    def apply(self, stage, *, pack_policy=None):
+        from pack_policy import assess, checked_policy, checked_stage_segments
+        from pack_incidents import read_incidents, receipt_checksums, retained_originals
         stage = Path(stage).resolve()
         require(not stage.is_relative_to(self.jp.parent), "补丁暂存目录须位于游戏目录之外")
         plan = json.loads(local_path(stage, "plan.json").read_bytes())
         entries = checked_entries(plan)
-        for item in entries:
-            if (item["patched_sha256"] != item["original_sha256"]
-                    and requires_official_bytes(item["path"], item["original_sha256"])):
-                raise ValueError(f"此旧补丁会改写日服运行时校验的资源 {item['path']}。"
-                                 "请先还原日服原件，再用当前工具重新生成补丁。")
+        policy = checked_policy(plan.get("pack_policy", "auto"))
+        require(pack_policy is None or pack_policy == policy, "暂存计划与选中的资源包策略不同，请重新生成。")
         require(plan.get("source_regions") == ["CN", "JP"],
                 "此补丁未登记国服和日服双端来源，请使用当前工具重新生成，再执行替换。")
         mode = checked_mode(plan.get("mode"))
@@ -518,10 +511,10 @@ class NativeInstallation:
         if previous_version:
             self.check_old_version(old, planned_originals)
         elif old and old["phase"] in ("restored", "awaiting_download"):
-            # An official check can remove a formerly patched target after our
-            # last restore. Carry the protected baseline into the new receipt.
+            # A same-version target may have disappeared after an earlier restore.
+            # Its recorded original and the rechecked catalog still own this path.
             old_entries = {item["path"]: item for item in old["entries"] if item["path"] not in planned_originals
-                           and requires_official_bytes(item["path"], item["original_sha256"])}
+                           and target_digest(self.jp, item["path"]) is None}
         elif old:
             require(old["phase"] != "restoring", "上次还原尚未完成，请先重新执行「还原日服原件」，再安装补丁")
             old_entries = {item["path"]: item for item in old["entries"]}
@@ -572,6 +565,23 @@ class NativeInstallation:
         pending = [i["path"] for i in entries if current[i["path"]] != i["patched_sha256"]]
         if pending:
             closed_game()
+        incidents = read_incidents(self.jp, self.state)
+        proposed = [item for item in entries if item["path"] in new_names]
+        originals = {item["path"]: (local_path(self.jp, item["path"]) if current[item["path"]] == item["original_sha256"]
+                                    else self.backup(item)) for item in proposed}
+        original_by_name = {name.casefold(): source for name, source in originals.items()}
+        def original_file(path):
+            return original_by_name.get(Path(path).relative_to(self.jp).as_posix().casefold(), path)
+        retained = retained_originals(self.jp, incidents, original_path=original_file) if policy == "conservative" else {}
+        held_by_name = {name.casefold(): reason for name, reason in retained.items()}
+        spans = checked_stage_segments(stage, plan, proposed)
+        _, rejected = assess(self.jp, stage / "files", proposed, incidents, original_path=original_file,
+                             expected_segments=spans)
+        rejected.update({i["path"]: held_by_name[i["path"].casefold()] for i in proposed
+                         if i["path"].casefold() in held_by_name and i["patched_sha256"] != i["original_sha256"]})
+        if rejected:
+            raise ValueError("暂存补丁未通过当前安装的资源核验，请用当前助手重新生成。\n" +
+                             "\n".join(f"{name}　{reason}" for name, reason in rejected.items()))
         # A newer stage can drop a target that the old receipt still hands to the downloader.
         watched = {item["path"] for item in entries}
         if old:
@@ -597,7 +607,9 @@ class NativeInstallation:
                 copy_atomically(local_path(self.jp, name), backup, item["original_sha256"])
             else:
                 require(digest(backup) == item["original_sha256"], f"原版备份损坏：{name}")
+        checksums = receipt_checksums(proposed, originals.__getitem__, sources.__getitem__)
         r = {"schema": 1, "installation": self.location, "phase": "applying", "entries": entries, "plan_id": plan_id, "mode": mode,
+             "pack_policy": policy, "pack_checksums": checksums,
              "previous": previous, "manifests": declared, "identity": version, "versions": plan.get("versions")}
         unpatched = {name: digest(local_path(self.jp, name)) for name in required_sources if name not in new_names
                      and name not in old_entries}
@@ -618,18 +630,19 @@ class NativeInstallation:
             except (OSError, ValueError) as recovery:
                 raise ValueError(f"安装中止，备份记录已保留；请重试还原。原因：{exc}；还原结果：{recovery}") from exc
             raise ValueError(f"安装中止。还原结果 {restored['action']}，原版备份已保留。原因：{exc}") from exc
-        r.update(phase="installed", previous={})
+        applied_at = old.get("applied_at") if old and old["phase"] == "installed" and not pending else None
+        r.update(phase="installed", previous={}, applied_at=applied_at or time.time())
         self.journal(r)
         return {"action": "applied" if pending else "already_applied", "files": len(pending), "entries": len(entries)}
 
 
-def apply(jp, stage, state, *, finish_update=False, after_install=None):
+def apply(jp, stage, state, *, finish_update=False, after_install=None, pack_policy=None):
     from update_workflow import ensure_install_allowed, finish_if_pending
 
     install = NativeInstallation(jp, state)
     with exclusive(install.lock):
         ensure_install_allowed(install, finish_update)
-        result = install.apply(stage)
+        result = install.apply(stage, pack_policy=pack_policy)
         finish_if_pending(install, finish_update)
         if after_install is not None:
             after_install()
@@ -648,9 +661,10 @@ if __name__ == "__main__":
     cli.add_argument("--jp", type=Path, default=DEFAULTS["JP"])
     cli.add_argument("--stage", type=Path, default=PROJECT / "local-data" / "staged")
     cli.add_argument("--state", type=Path, default=PROJECT / "local-state")
+    cli.add_argument("--pack-policy", choices=("auto", "conservative"))
     args = cli.parse_args()
     try:
-        response = apply(args.jp, args.stage, args.state) if args.action == "apply" else restore(args.jp, args.state)
+        response = apply(args.jp, args.stage, args.state, pack_policy=args.pack_policy) if args.action == "apply" else restore(args.jp, args.state)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         sys.exit(f"操作未完成：{error}")
     print(json.dumps(response, ensure_ascii=False, indent=2))

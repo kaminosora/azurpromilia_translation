@@ -1,9 +1,11 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 
 import native_install as native
 
@@ -20,7 +22,7 @@ class NativeTransactionTests(unittest.TestCase):
         jp = root / "JP" / "AzurPromiliaJP_Data"
         jp.mkdir(parents=True)
         self.names = ["resources.assets", ".res/raw_base_package/BundleFiles/abc.r",
-                      "StreamingAssets/.res/default_package/def.r"]
+                      "StreamingAssets/.res/raw_streaming_package/def.r"]
         self.originals = {name: ("old-" + name).encode() for name in self.names}
         for name, data in self.originals.items():
             p = jp / name
@@ -91,6 +93,15 @@ class NativeTransactionTests(unittest.TestCase):
     def restore(self):
         return native.restore(self.jp, self.state)
 
+    def report_rejected(self, name, output):
+        folder = self.jp.parent / "PersistentDataPath/Log"
+        folder.mkdir(parents=True)
+        (folder / "MJLog_2026_1207_0000_01.log").write_text(
+            f"[00:01:01.000][4][Error]File CRC Error: {(self.jp / name).as_posix()},"
+            f"crc: {zlib.crc32(output)},fileCRC:{zlib.crc32(self.originals[name])}\n"
+            f"[00:01:01.012][4][Error]Find corrupted asset bundle file and delete : {Path(name).name}\n",
+            encoding="utf-8")
+
     def test_legacy_stage_cannot_be_reinstalled_and_its_receipt_can_restore(self):
         self.install()
         plan = json.loads(self.planfile.read_bytes())
@@ -118,6 +129,12 @@ class NativeTransactionTests(unittest.TestCase):
         self.check(self.originals)
 
     def test_legacy_texture_stage_requires_intact_type_information(self):
+        name = "StreamingAssets/.res/default_package/texture.r"
+        self.names.append(name)
+        self.originals[name] = b"unknown official bundle"
+        (self.jp / name).parent.mkdir(parents=True)
+        (self.jp / name).write_bytes(self.originals[name])
+        self.contents = self.prepare(1, self.names)
         plan = json.loads(self.planfile.read_bytes())
         plan["entries"][-1]["kind"] = "static+texture"
         self.planfile.write_text(json.dumps(plan))
@@ -133,8 +150,11 @@ class NativeTransactionTests(unittest.TestCase):
         self.check(self.originals)
         del layers["builtin"]["optional_type_tree_omitted"]
         reportfile.write_text(json.dumps(report))
-        self.assertEqual(self.install()["action"], "applied")
-        self.assertEqual(self.restore()["action"], "restored")
+        # Unflagged reporting alone cannot attest to the binary structure.
+        with self.assertRaisesRegex(ValueError, "缺少可核实的资源段生成记录"):
+            self.install()
+        self.assertFalse(self.installation().receipt.exists())
+        self.check(self.originals)
 
     def test_uncached_mode_preview_leaves_install_alone_and_apply_rebuilds_from_originals(self):
         from contextlib import redirect_stdout
@@ -145,8 +165,10 @@ class NativeTransactionTests(unittest.TestCase):
         options = ["--jp", str(self.jp), "--cn", str(self.jp), "--state", str(self.state),
                    "--cache", str(cache), "--mode", "relaxed"]
 
-        def build(regions, destination, build_allowed=True, *, mode):
+        def build(regions, destination, build_allowed=True, *, mode, pack_policy, native_state):
             self.assertEqual(mode, "relaxed")
+            self.assertEqual(pack_policy, "auto")
+            self.assertEqual(native_state, self.installation().state)
             if not build_allowed:
                 return None
             self.check(self.originals)
@@ -346,19 +368,47 @@ class NativeTransactionTests(unittest.TestCase):
         self.assertEqual(self.restore()["action"], "official")
 
     def test_old_plan_touching_runtime_verified_baseline_is_rejected_before_any_write(self):
-        path = ".res/default_package/BundleFiles/qdfevq5hs3qgubrgdwoyua.r"
-        original = "f4f0fc7598c91ee19dcb78db6553374afb9776969182bf3a4369c529e69a8061"
-        old_patch = "b9059301c0065ff432a9ddcc60752df2ea7d01a5895ee32bd8d949242696ea3c"
-        self.assertTrue(native.requires_official_bytes(path.upper().replace("/", "\\"), original))
-        self.assertFalse(native.requires_official_bytes(path, old_patch))
-        self.assertFalse(native.requires_official_bytes(path.replace(".res/", "StreamingAssets/.res/"), original))
         self.install()
         receipt = self.installation().receipt.read_bytes()
+        name = self.names[1]
+        self.report_rejected(name, self.contents[name])
+        with self.assertRaisesRegex(ValueError, "未通过当前安装的资源核验"):
+            self.install()
+        self.assertEqual(self.installation().receipt.read_bytes(), receipt)
+        self.check(self.contents)
+
+        updated = self.prepare(2, self.names)
         plan = json.loads(self.planfile.read_bytes())
-        plan["entries"].append({"path": path, "original_sha256": original, "patched_sha256": old_patch})
+        plan["pack_policy"] = "conservative"
         self.planfile.write_text(json.dumps(plan))
-        with patch.object(native, "identity", side_effect=AssertionError("must reject before staging")), \
-             self.assertRaisesRegex(ValueError, "旧补丁.*运行时校验"):
+        with self.assertRaisesRegex(ValueError, "未通过当前安装的资源核验"):
+            self.install()
+        self.assertEqual(self.installation().receipt.read_bytes(), receipt)
+        self.check(self.contents)
+        plan["pack_policy"] = "auto"
+        self.planfile.write_text(json.dumps(plan))
+        self.assertEqual(self.install()["action"], "applied")
+        self.check(updated)
+
+    @unittest.skipUnless(os.name == "nt", "Windows case-insensitive resource paths")
+    def test_conservative_manual_stage_uses_backup_despite_log_plan_and_disk_casing(self):
+        actual = self.names[1]
+        alias = actual.replace("abc.r", "aBC.r")
+        def change_plan(policy):
+            plan = json.loads(self.planfile.read_bytes())
+            plan["entries"][1]["path"] = alias
+            plan["pack_policy"] = policy
+            self.planfile.write_text(json.dumps(plan))
+
+        change_plan("auto")
+        self.install()
+        receipt = self.installation().receipt.read_bytes()
+        self.report_rejected(actual, self.contents[actual])
+        log, = (self.jp.parent / "PersistentDataPath/Log").glob("*.log")
+        log.write_text(log.read_text().replace(actual, actual.swapcase()), encoding="utf-8")
+        self.prepare(2, self.names)
+        change_plan("conservative")
+        with self.assertRaisesRegex(ValueError, "所选策略保留当前原件"):
             self.install()
         self.assertEqual(self.installation().receipt.read_bytes(), receipt)
         self.check(self.contents)
@@ -378,12 +428,15 @@ class NativeTransactionTests(unittest.TestCase):
 
     def test_protected_original_is_rechecked_after_a_completed_restore(self):
         self.install()
-        self.restore()
         retired = self.names[-1]
+        self.report_rejected(retired, self.contents[retired])
+        self.restore()
         (self.jp / retired).unlink()
         self.prepare(2, self.names[:2])
-        with patch.dict(native.RUNTIME_VERIFIED_ORIGINALS, {retired: sha(self.originals[retired])}):
-            self.assertEqual(self.install()["action"], "applied")
+        plan = json.loads(self.planfile.read_bytes())
+        plan["pack_policy"] = "conservative"
+        self.planfile.write_text(json.dumps(plan))
+        self.assertEqual(self.install()["action"], "applied")
         self.assertEqual((self.jp / retired).read_bytes(), self.originals[retired])
 
     def test_restore_missing_startup_asset_via_launcher_manifest_identity(self):
@@ -438,7 +491,7 @@ class NativeTransactionTests(unittest.TestCase):
         self.restore()
         name = self.names[1]
         (self.jp / name).unlink()
-        other = self.jp / ".res/default_package/TempFiles/def.r.part"
+        other = self.jp / ".res/raw_streaming_package/TempFiles/def.r.part"
         other.parent.mkdir(parents=True)
         other.write_bytes(b"other download")
         view = self.installation()
@@ -569,7 +622,7 @@ class NativeTransactionTests(unittest.TestCase):
             self.install()
         self.check(self.originals)
         self.publish_catalog(1)
-        pending = self.jp / ".res/default_package/ManifestFiles/0release_default_package_1.version"
+        pending = self.jp / ".res/raw_streaming_package/ManifestFiles/0release_raw_streaming_package_1.version"
         pending.parent.mkdir(parents=True)
         pending.write_bytes(b"1")
         with self.assertRaisesRegex(ValueError, "本机资源版本"):

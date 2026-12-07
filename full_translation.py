@@ -15,7 +15,7 @@ import gameplay
 import local_catalog
 import native_install
 import update_workflow
-from coverage_details import write_details
+from coverage_details import cached_details_match, write_details
 from version_preflight import catalog_hashes
 from translate import (DEFAULTS, PROJECT, TARGET, atomic_write, closed_game,
                        data_dir, ensure_official, exclusive, manifest_info, sha)
@@ -29,7 +29,7 @@ MODULES = ("full_translation.py", "gameplay.py", "gametables.py", "local_catalog
            "game_fonts.py", "translate.py", "extra_words.py", "reviewed_equivalents.py", "graphics_fitted_titles.py",
            "coverage_report.py", "graphics_atlas_fit.py", "version_preflight.py",
            "prefab_text_sources.py", "prefab_text_sources.ps1", "banner_artwork.py", "banner_ocr.ps1",
-           "banner_catalog_binding.py")
+           "banner_catalog_binding.py", "pack_policy.py", "pack_incidents.py", "pack_structure.py", "pack_structure.ps1")
 
 
 def ui_pack_inventory(root):
@@ -47,8 +47,9 @@ def ui_pack_inventory(root):
     return layers
 
 
-def fingerprint(regions, mode="cautious"):
+def fingerprint(regions, mode="cautious", *, pack_policy="auto", incidents=()):
     from banner_artwork import ocr_cache_identity
+    from pack_policy import checked_policy
     if mode not in gameplay.MODES:
         raise ValueError(f"未知文本模式：{mode}")
     inputs = {}
@@ -63,7 +64,8 @@ def fingerprint(regions, mode="cautious"):
             data[TARGET] = local_catalog.digest(root / TARGET)
         inputs[region] = data
     engine = {name: local_catalog.digest(PROJECT / name) for name in MODULES if name != "full_translation.py"}
-    engine["runtime_verified_originals"] = native_install.RUNTIME_VERIFIED_ORIGINALS
+    engine["pack_policy"] = checked_policy(pack_policy)
+    engine["pack_incidents"] = list(incidents)
     engine["banner_ocr_models"] = ocr_cache_identity()
     tree = ast.parse((PROJECT / "full_translation.py").read_bytes())
     tree.body = [node for node in tree.body if not (isinstance(node, ast.FunctionDef) and node.name in ("main", "describe"))]
@@ -81,23 +83,33 @@ def record_file(path, original, updated, kind, stats):
 def validate_files(stage, jp, entries):
     for item in native_install.checked_entries({"schema": 1, "entries": entries}):
         name = item["path"]
-        if native_install.requires_official_bytes(name, item["original_sha256"]):
-            raise ValueError(f"构建包含必须保留日服原件的资源包：{name}")
         if local_catalog.digest(native_install.local_path(jp, name)) != item["original_sha256"]:
             raise ValueError(f"生成期间日服原文件变化，请完成更新或还原后重试：{name}")
         if local_catalog.digest(native_install.local_path(stage, "files/" + name)) != item["patched_sha256"]:
             raise ValueError(f"生成文件回读不一致：{name}")
 
 
-def runtime_retained_packs(jp):
-    retained = {}
-    for name in native_install.RUNTIME_VERIFIED_ORIGINALS:
-        if native_install.requires_official_bytes(name, native_install.target_digest(jp, name)):
-            retained[name] = f"该包旧版的邮箱图片加载失败后，日服核对 CRC 并移除了 {Path(name).name}。本次保留原包。"
-    return retained
+def build_stage(regions, destination, temp, inputs, mode="cautious", *, pack_policy="auto", incidents=()):
+    from pack_incidents import retained_originals
+    from pack_policy import checked_policy
+    checked_policy(pack_policy)
+    retained = retained_originals(regions["JP"], incidents) if pack_policy == "conservative" else {}
+    while True:
+        with tempfile.TemporaryDirectory(dir=temp, prefix="verify-") as folder:
+            work = Path(folder)
+            stage = work / "result"
+            rejected = _build_attempt(regions, stage, work, inputs, mode, pack_policy, incidents, retained)
+            if not rejected:
+                stage.rename(destination)
+                return
+            if any(name in retained for name in rejected):
+                raise ValueError("资源包验证未通过，无法单独还原此资源的依赖。\n" +
+                                 "\n".join(f"{n}　{reason}" for n, reason in rejected.items()))
+            print("以下候选未通过核验，保留对应原件并重新生成有关联的资源：", rejected, flush=True)
+            retained.update(rejected)
 
 
-def build_stage(regions, destination, temp, inputs, mode="cautious"):
+def _build_attempt(regions, destination, temp, inputs, mode, pack_policy, incidents, retained_packs):
     from banner_catalog_binding import read_banner_bindings
     from prefab_text_sources import read_prefab_sources
     from static_ui import build_static_ui
@@ -132,8 +144,13 @@ def build_stage(regions, destination, temp, inputs, mode="cautious"):
         result = layer_dir / "translated"
         retained = destination / f"retained-{layer}.jsonl"
         relaxed = destination / f"relaxed-{layer}.jsonl" if mode == "relaxed" else None
+        kept_sources = {jp_meta[k]["path"]: retained_packs[jp_meta[k]["path"]] for k in ("table", "pool")
+                        if jp_meta[k]["path"] in retained_packs}
         report[layer] = gameplay.build(layer_dir / "JP", layer_dir / "CN", result, retained,
-                                       table_translations=table_translations, mode=mode, relaxed_path=relaxed)
+                                       table_translations=table_translations, mode=mode, relaxed_path=relaxed,
+                                       keep_original=bool(kept_sources))
+        if kept_sources:
+            report[layer]["retained_dependencies"] = kept_sources
         report[layer]["retained_rows_file"] = retained.name
         if relaxed is not None:
             report[layer]["relaxed_rows_file"] = relaxed.name
@@ -166,7 +183,6 @@ def build_stage(regions, destination, temp, inputs, mode="cautious"):
     report["prefab_selection"] = {}
     report["atlas_selection"] = {}
     report["atlas_fit_selection"] = {}
-    retained_packs = runtime_retained_packs(jp)
     producers = (("static_ui", lambda: build_static_ui(jp, cn, files, font_chars=font_chars,
                                                       table_translations=table_translations, retained_packs=retained_packs,
                                                       prefab_reader=read_prefab_sources)),
@@ -175,11 +191,13 @@ def build_stage(regions, destination, temp, inputs, mode="cautious"):
                  ("prefabs", lambda: build_prefabs(jp, cn, files, report["prefab_selection"],
                                                   retained_packs=retained_packs)),
                  ("atlases", lambda: build_atlases(jp, cn, files, report=report["atlas_selection"],
-                                                   atlas_paths=report["texture_selection"]["atlas_paths"])),
+                                                   atlas_paths=report["texture_selection"]["atlas_paths"],
+                                                   retained_packs=retained_packs)),
                  ("atlas_fit", lambda: build_atlas_fit(jp, cn, files, previous=report["atlases"],
                                                        report=report["atlas_fit_selection"], retained_packs=retained_packs)),
-                 ("fonts", lambda: build_fonts(jp, cn, temp, files, font_chars)),
-                 ("media", lambda: build_story_videos(jp, cn, temp, files, report=report["media_selection"])))
+                 ("fonts", lambda: build_fonts(jp, cn, temp, files, font_chars, retained_packs=retained_packs)),
+                 ("media", lambda: build_story_videos(jp, cn, temp, files, report=report["media_selection"],
+                                                      retained_packs=retained_packs)))
     by_path = {entry["path"]: entry for entry in entries}
     for name, producer in producers:
         print(f"正在处理 {name}…", flush=True)
@@ -208,12 +226,23 @@ def build_stage(regions, destination, temp, inputs, mode="cautious"):
                    for key, status in labels.items() if status == "replaced"}
     report["unique_atlas_labels"] = len(atlas_labels)
     validate_files(destination, jp, entries)
+    from pack_policy import assess, planned_segments
+    segments = planned_segments(report)
+    print("正在按日服官方清单复核改动段、相邻数据与 Unity 对象结构…", flush=True)
+    audited, rejected = assess(jp, files, entries, incidents, original_path=Path, expected_segments=segments)
+    rejected.update({e["path"]: retained_packs[e["path"]] for e in entries if e["path"] in retained_packs})
+    if rejected:
+        return rejected
+    report["pack_validation"] = {"policy": pack_policy, "audits": audited, "retained": retained_packs,
+                                 "incidents": list(incidents)}
     plan = {"schema": 1, "source_regions": ["CN", "JP"], "mode": mode, "manifests": manifests,
-            "versions": versions, "entries": entries}
+            "versions": versions, "entries": entries, "pack_policy": pack_policy,
+            "pack_segments": {name: sorted(spans) for name, spans in segments.items()}}
     for name, obj in (("report.json", report), ("plan.json", plan)):
         (destination / name).write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
     from coverage_report import summary
     (destination / "coverage.md").write_text(summary(report, plan), encoding="utf-8")
+    return {}
 
 
 def update_picture_report(report):
@@ -236,11 +265,13 @@ def update_picture_report(report):
                                                   if k in row["layers"])) for k in pictures["by_layer"]}
 
 
-def cached_stage(regions, cache, build_allowed=True, *, mode="cautious"):
+def cached_stage(regions, cache, build_allowed=True, *, mode="cautious", pack_policy="auto", native_state=None):
+    from pack_incidents import read_incidents
     cache = cache.resolve()
     if any(cache.is_relative_to(root.parent) for root in regions.values()):
         raise ValueError("补丁工作目录须位于所有游戏安装目录之外")
-    key, inputs = fingerprint(regions, mode)
+    incidents = read_incidents(regions["JP"], native_state)
+    key, inputs = fingerprint(regions, mode, pack_policy=pack_policy, incidents=incidents)
     destination = cache / "stages" / key
     if not (destination / "plan.json").exists():
         if not build_allowed:
@@ -251,21 +282,28 @@ def cached_stage(regions, cache, build_allowed=True, *, mode="cautious"):
                 with tempfile.TemporaryDirectory(prefix="building-", dir=destination.parent) as workspace:
                     working = Path(workspace)
                     staged = working / "result"
-                    build_stage(regions, staged, working, inputs, mode)
-                    if fingerprint(regions, mode)[0] != key:
+                    build_stage(regions, staged, working, inputs, mode, pack_policy=pack_policy, incidents=incidents)
+                    latest = read_incidents(regions["JP"], native_state)
+                    if fingerprint(regions, mode, pack_policy=pack_policy, incidents=latest)[0] != key:
                         raise ValueError("构建过程中客户端版本或工具发生了变化，请重试")
                     staged.rename(destination)
     plan = json.loads(native_install.local_path(destination, "plan.json").read_bytes())
-    if plan.get("mode") != mode:
+    if plan.get("mode") != mode or plan.get("pack_policy") != pack_policy:
         raise ValueError("缓存补丁与所选文本模式不符，请检查该版本的生成目录。")
     return destination
 
 
 def describe(stage):
+    from pack_policy import POLICIES
     from coverage_report import mode_label, picture_coverage
     report = json.loads((stage / "report.json").read_bytes())
     plan = json.loads((stage / "plan.json").read_bytes())
     print(f"文本替换条件：{mode_label(plan.get('mode'))}")
+    validation = report.get("pack_validation")
+    if validation:
+        print(f"资源包处理：{POLICIES[validation['policy']]}，通过结构核验 {len(validation['audits'])} 包。")
+        for name, reason in validation["retained"].items():
+            print(f"  保留原件　{name}　{reason}")
     update_workflow.print_hot_versions("本次补丁使用的资源", plan.get("versions"))
     for layer in ("active", "builtin"):
         section = report[layer]
@@ -282,7 +320,8 @@ def describe(stage):
         print("保留日服原值：" + "，".join(f"{label} {counts.get(k, 0):,}" for k, label in (
             ("jp_not_implemented", "标注未实装"), ("jp_only", "日服独有键"), ("regional_price", "金额"),
             ("protected_shop", "商城价格或购买权益差异"), ("regional_service", "渠道/发行差异"),
-            ("number_mismatch", "数字差异"), ("format_mismatch", "格式差异"), ("empty_cn", "国服缺译"))))
+            ("number_mismatch", "数字差异"), ("format_mismatch", "格式差异"), ("empty_cn", "国服缺译"),
+            ("pack_retained", "关联的语言表和字符串池需成对保留"))))
     for part in report["static_ui"]:
         if part.get("skipped"):
             print(f"保留日服界面资源 {part['relative_path']}：{part['skipped']}")
@@ -323,6 +362,7 @@ def main(argv=None):
     cli.add_argument("--preview", action="store_true", help="只计算在线资源的更新量")
     cli.add_argument("--stage", type=Path, help="使用已经生成的完整补丁目录")
     cli.add_argument("--mode", choices=gameplay.MODES, help="主表文本替换条件：cautious 谨慎（默认），relaxed 宽松")
+    cli.add_argument("--pack-policy", choices=("auto", "conservative"), help="资源包策略：自动验证（默认）或保留故障包原件")
     cli.add_argument("--launcher", type=Path, help="日服官方启动器路径（查更启动和汉化游玩使用）")
     args = cli.parse_args(argv)
     pack_store = args.cache.resolve() / "cn-packs"
@@ -363,10 +403,13 @@ def main(argv=None):
         print("国服资源包更新结果：" + json.dumps(result, ensure_ascii=False, default=str))
         return
     mode = args.mode or "cautious"
+    policy = args.pack_policy or "auto"
     latest_details = args.cache.resolve() / "未对齐明细.html"
-    mode_details = mode_report_path(latest_details.parent, mode)
-    selected_details = mode_details if args.mode else latest_details
-    if args.action == "details" and not args.stage and selected_details.is_file():
+    mode_details = mode_report_path(latest_details.parent, mode, policy)
+    selected_details = mode_details if args.mode or args.pack_policy else latest_details
+    explicit_selection = args.mode or args.pack_policy
+    if args.action == "details" and not args.stage and cached_details_match(
+            selected_details, mode if explicit_selection else None, policy if explicit_selection else None):
         print(f"打开上一次生成的明细：{selected_details}")
         os.startfile(str(selected_details))
         return
@@ -420,7 +463,10 @@ def main(argv=None):
         update_workflow.ensure_install_allowed(native_install.NativeInstallation(jp, args.state), finish_update)
     if args.stage and args.action != "inventory":
         stage = args.stage.resolve()
-        plan_mode = json.loads(native_install.local_path(stage, "plan.json").read_bytes()).get("mode")
+        plan = json.loads(native_install.local_path(stage, "plan.json").read_bytes())
+        plan_mode = plan.get("mode")
+        if args.pack_policy and plan.get("pack_policy", "auto") != policy:
+            raise ValueError("指定补丁目录与选中的资源包策略不同，请重新生成。")
         if args.mode and plan_mode != args.mode:
             raise ValueError("指定的补丁目录与所选模式不符，请选择该模式的补丁目录或重新生成。")
         if installing:
@@ -442,9 +488,10 @@ def main(argv=None):
             from inventory import inventory
             print(json.dumps(inventory(regions), ensure_ascii=False, indent=2))
             return
-        stage = cached_stage(regions, stage_cache, build_allowed=False, mode=mode)
+        install = native_install.NativeInstallation(jp, args.state)
+        stage = cached_stage(regions, stage_cache, build_allowed=False, mode=mode, pack_policy=policy,
+                             native_state=install.state)
         if not stage:
-            install = native_install.NativeInstallation(jp, args.state)
             with exclusive(install.lock):
                 receipt = install.load()
                 if receipt and any(r["status"] in ("patched", "previous_patch")
@@ -459,7 +506,7 @@ def main(argv=None):
                     if result["action"] not in ("restored", "official"):
                         raise ValueError("日服状态在准备构建时发生变化，请检查安装状态后重试。")
             print("将从本机两服的当前版本构建补丁，游戏文件不会在构建阶段更改。", flush=True)
-            stage = cached_stage(regions, stage_cache, mode=mode)
+            stage = cached_stage(regions, stage_cache, mode=mode, pack_policy=policy, native_state=install.state)
     if not args.stage:
         write_details(stage)
         write_details(stage, mode_details)
@@ -468,8 +515,8 @@ def main(argv=None):
     else:
         details = stage / "未对齐明细.html"
     if args.action == "details":
-        if not details.is_file():
-            raise ValueError("指定的补丁目录缺少已生成的 HTML 明细，可直接查看其中的 retained-active.jsonl。")
+        if args.stage:
+            details = write_details(stage)
         os.startfile(str(details))
         return
     describe(stage)
@@ -477,7 +524,8 @@ def main(argv=None):
         print(f"可筛选的未对齐明细：{details}")
     if installing:
         closed_game()
-        installed = native_install.apply(jp, stage, args.state, finish_update=finish_update, after_install=after_install)
+        installed = native_install.apply(jp, stage, args.state, pack_policy=args.pack_policy,
+                                         finish_update=finish_update, after_install=after_install)
         print("安装结果：" + json.dumps(installed, ensure_ascii=False))
         if installed["action"] == "applied":
             print(f"替换完成，{installed['files']} 个资源已经写入并回读校验。")

@@ -20,6 +20,7 @@ class PackCliTests(unittest.TestCase):
         self.cn = self.cache / "CN" / "AzurPromilia_Data"
         self.jp.mkdir(parents=True)
         self.cn.mkdir(parents=True)
+        (self.jp / "resources.assets").write_bytes(b"jp original")
         (self.jp.parent / "manifest.json").write_bytes(b"original")
         (self.cn / "resources.assets").write_bytes(b"cn source")
         self.index = self.cn.parent / cn_pack.INDEX_NAME
@@ -45,10 +46,11 @@ class PackCliTests(unittest.TestCase):
     def test_pack_builds_pin_source_and_separate_modes(self):
         stages = []
 
-        def find_stage(regions, cache, build_allowed=True, *, mode):
+        def find_stage(regions, cache, build_allowed=True, *, mode, pack_policy, native_state):
             self.assertEqual(regions, {"JP": self.jp, "CN": self.cn})
             self.assertFalse(build_allowed)
-            stages.append(cache / "stages" / cli.fingerprint(regions, mode)[0])
+            self.assertEqual(native_state.parent.parent, self.cache / "state")
+            stages.append(cache / "stages" / cli.fingerprint(regions, mode, pack_policy=pack_policy)[0])
             raise RuntimeError("stop after cache lookup")
 
         with patch.object(cli, "catalog_hashes", return_value={}), \
@@ -56,12 +58,14 @@ class PackCliTests(unittest.TestCase):
              patch.object(cn_pack, "active_root", return_value=self.cn) as active, \
              patch.object(cli, "cached_stage", side_effect=find_stage):
             for mode in ("cautious", "relaxed"):
-                with self.assertRaisesRegex(RuntimeError, "stop after cache lookup"):
-                    self.run_cli("plan", "--source", "pack", "--jp", self.jp, "--mode", mode)
-        self.assertEqual(lookup.call_count, 2)
+                for policy in ("auto", "conservative"):
+                    with self.assertRaisesRegex(RuntimeError, "stop after cache lookup"):
+                        self.run_cli("plan", "--source", "pack", "--jp", self.jp, "--mode", mode,
+                                     "--pack-policy", policy, "--state", self.cache / "state")
+        self.assertEqual(lookup.call_count, 4)
         self.assertTrue(all(c.args == (self.jp, "JP") for c in lookup.call_args_list))
         active.assert_called_with(self.store, verify=True)
-        self.assertNotEqual(stages[0], stages[1])
+        self.assertEqual(len(set(stages)), 4)
         self.assertTrue(all(p.is_relative_to(self.cache / "pack-builds" / digest(self.index)) for p in stages))
 
     def test_compare_and_full_preview_work_without_a_game(self):

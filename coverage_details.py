@@ -13,11 +13,25 @@ import re
 import tempfile
 from urllib.parse import quote
 
-from coverage_report import mode_label
+from coverage_report import mode_label, pack_overview, pack_rows
 from translate import atomic_write
 
 
 FILENAME = "未对齐明细.html"
+_CACHE_META = re.compile(rb'<meta name="azp-pack-report" content="1/(cautious|relaxed)/(auto|conservative)">')
+
+
+def cached_details_match(path, mode=None, pack_policy=None):
+    """Only reuse a saved report which records this report format and the selected policies."""
+    try:
+        with Path(path).open("rb") as stream:
+            marker = _CACHE_META.search(stream.read(512))
+    except (FileNotFoundError, IsADirectoryError):
+        return False
+    return bool(marker and (mode is None or marker[1].decode() == mode)
+                and (pack_policy is None or marker[2].decode() == pack_policy))
+
+
 MISMATCH = ("number_mismatch", "format_mismatch")
 REASONS = {
     "number_mismatch": "数字或数量表述未对齐",
@@ -28,6 +42,7 @@ REASONS = {
     "jp_only": "仅日服有此键",
     "empty_cn": "国服同键缺译",
     "jp_not_implemented": "日服标记未实装",
+    "pack_retained": "关联的语言表和字符串池需成对保留",
 }
 
 # These are descriptive Chinese names for the resource tables. Actual screens
@@ -364,8 +379,8 @@ def resource_rows(report, versions=None, ui_values=None):
         if isinstance(result, dict) and "cn_bytes" in result and "jp_bytes" in result:
             desc += f"。国服 {result['cn_bytes']:,} 字节，日服 {result['jp_bytes']:,} 字节。"
         add("剧情视频", movie, desc)
-    return [{"kind": kind, "key": key, "detail": detail, "layer": "、".join(sorted(layers))}
-            for (kind, key, detail), layers in entries.items()]
+    return pack_rows(report) + [{"kind": kind, "key": key, "detail": detail, "layer": "、".join(sorted(layers))}
+                                for (kind, key, detail), layers in entries.items()]
 
 
 def read_rows(path):
@@ -387,6 +402,8 @@ def write_details(stage, output=None):
     report = json.loads((stage / "report.json").read_bytes())
     plan = json.loads((stage / "plan.json").read_bytes())
     mode = plan.get("mode")
+    pack_intro = pack_overview(report, plan)
+    policy = plan.get("pack_policy")
     versions = plan["versions"]["active"]
     destination = Path(output) if output is not None else stage / FILENAME
     if destination.suffix.lower() != ".html":
@@ -401,7 +418,7 @@ def write_details(stage, output=None):
     if mode == "relaxed" and (set(extra_counts).difference(MISMATCH) or
                               extra_counts != +Counter(report["active"]["relaxed_counts"])):
         raise ValueError("宽松额外改写明细的行数或原因与生成报告不一致")
-    payload = json.dumps({"mode": mode, "versions": versions, "labels": TABLE_NAMES, "reasons": REASONS,
+    payload = json.dumps({"mode": mode, "packPolicy": policy, "versions": versions, "labels": TABLE_NAMES, "reasons": REASONS,
                           "rows": dataset, "relaxedRows": extra,
                           "resources": resource_rows(report, versions, staged_ui_values(stage, report, plan))},
                          ensure_ascii=False, separators=(",", ":"))
@@ -422,19 +439,21 @@ def write_details(stage, output=None):
         intro += (f"宽松模式额外写入中文 {len(extra):,} 条，其中数字差异 {extra_counts['number_mismatch']:,} 条、"
                   f"格式或参数差异 {extra_counts['format_mismatch']:,} 条。")
         extra_link = f'<a href="{local_link("relaxed-active.jsonl")}">宽松额外改写清单（JSONL）</a>　'
+    marker = (f'<meta name="azp-pack-report" content="1/{mode}/{policy}">' if policy and mode in ("cautious", "relaxed") else "")
     doc = f"""<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="zh-CN"><head><meta charset="utf-8">{marker}<meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-{digest}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>游戏主表替换明细</title><style>{_CSS}</style></head><body><main>
-<header><p class="muted">{mode_label(mode)}　·　日服热更 {escape(str(versions['JP']))}　国服热更 {escape(str(versions['CN']))}</p>
+<header><p class="muted">{mode_label(mode)}　·　构建时的日服热更 {escape(str(versions['JP']))}　国服热更 {escape(str(versions['CN']))}</p>
 <h1>游戏主表替换明细</h1><p>{intro}</p>
+<p>{escape(pack_intro)}</p>
 <p class="muted">每行对应一个资源行号，同一句话可能用于多个技能等级。表名反映数据用途，具体画面可能复用同一条文字。</p>
 <p><a href="{local_link('retained-active.jsonl')}">保留日文清单（JSONL）</a>　{extra_link}<a href="{local_link('report.json')}">完整构建记录（JSON）</a></p></header>
 <label class="view-choice"{'' if mode == 'relaxed' else ' hidden'}>查看记录<select id="view"></select></label>
 <details class="panel"><summary id="summary-title">按表查看数量</summary><div class="tablewrap">
 <table class="summarytable"><thead><tr><th>内容与原始表名</th><th>数字差异</th><th>格式差异</th><th id="summary-other">其他保留行</th></tr></thead><tbody id="summary-body"></tbody></table></div></details>
-<details class="panel"><summary>查看固定文案对照、图片与其他保留项</summary>
-<p class="muted">用界面上的日文、中文、资源键或图片名搜索。记录中的“热更”和“内置”是两份独立资源，同一界面在游戏中取用哪一份需实际确认。</p>
+<details class="panel"><summary>查看资源包核验、整包保留、固定文案和图片</summary>
+<p class="muted">可输入界面文字、图片名或 .r 文件名。选择“资源包结构复核”可查看候选文件与官方清单的核对结果。历史拒载记录描述当时的文件。记录中的“热更”和“内置”是两份独立资源，同一界面在游戏中取用哪一份需实际确认。</p>
 <div class="filters"><label>资源类型<select id="resource-type"></select></label><label>查找资源<input type="search" id="resource-query" placeholder="日文、中文、键、图片名或保留原因"></label></div>
 <div class="pages"><span id="resource-count" role="status"></span><div><button id="resource-prev" type="button">上一页</button><button id="resource-next" type="button">下一页</button></div></div>
 <div class="tablewrap"><table class="rows"><thead><tr><th>资源类型 / 层</th><th>键或资源名称</th><th>构建记录</th></tr></thead><tbody id="resource-body"></tbody></table></div></details>

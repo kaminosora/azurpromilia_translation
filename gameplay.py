@@ -286,7 +286,7 @@ def record_translation(pairs, original, translated):
 
 
 def build(jp_dir, cn_dir, output, retained_path=None, *, table_translations=None,
-          mode="cautious", relaxed_path=None):
+          mode="cautious", relaxed_path=None, keep_original=False):
     """Build two plain layer files. The caller wraps them in the native codec."""
     if mode not in MODES:
         raise ValueError(f"未知替换模式：{mode}")
@@ -321,7 +321,9 @@ def build(jp_dir, cn_dir, output, retained_path=None, *, table_translations=None
                         table_translations[original] = None
                 audit = retained
                 reason = decision
-                if mode == "relaxed" and decision in RELAXABLE:
+                if keep_original and (decision == "translated" or mode == "relaxed" and decision in RELAXABLE):
+                    decision = reason = "pack_retained"
+                elif mode == "relaxed" and decision in RELAXABLE:
                     relaxed_counts[decision] += 1
                     audit = relaxed_log
                     decision = "translated"
@@ -337,7 +339,7 @@ def build(jp_dir, cn_dir, output, retained_path=None, *, table_translations=None
             breakdown[name] = dict(stats)
         from shared_text import differences
         shared = Counter()
-        for field, key, donor, name in differences(table, jp, source, cn):
+        for field, key, donor, name in (() if keep_original else differences(table, jp, source, cn)):
             value = cn_text(donor)
             decision = classify(jp_text(key), value)
             if decision == "translated":

@@ -9,8 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from coverage_details import FILENAME, resource_rows, staged_ui_values, write_details
-from coverage_report import carousel_rows, picture_coverage, summary
+from coverage_details import FILENAME, cached_details_match, resource_rows, staged_ui_values, write_details
+from coverage_report import carousel_rows, pack_overview, picture_coverage, summary
 
 
 class ParsedReport(HTMLParser):
@@ -42,6 +42,37 @@ class ParsedReport(HTMLParser):
 
 
 class CoverageDetailsTest(unittest.TestCase):
+    def test_pack_evidence_retention_and_current_report_identity(self):
+        aud = {"valid": True, "changed_segments": [{"objects": 12, "changed_objects": 2}], "unchanged_segments": 8,
+               "catalog": "manifest_8", "catalog_sha256": "a" * 64, "patched_sha256": "b" * 64,
+               "original_sha256": "c" * 64, "errors": []}
+        approved = ".res/default_package/BundleFiles/approved.r"
+        kept = "StreamingAssets/.res/default_package/original.r"
+        report = {"active": {"counts": {}}, "builtin": {"retained_dependencies": {kept: "关联段边界变化"}},
+                  "pack_validation": {"policy": "auto", "audits": {approved: aud}, "retained": {kept: "关联段边界变化"},
+                                      "incidents": [{"path": approved, "rejected_crc32": 42, "original_crc32": 1}]}}
+        plan = {"mode": "cautious", "pack_policy": "auto", "versions": {"active": {"CN": "1", "JP": "5"}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            (stage / "retained-active.jsonl").write_bytes(b"")
+            (stage / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+            (stage / "report.json").write_text(json.dumps(report), encoding="utf-8")
+            doc = write_details(stage)
+            self.assertTrue(cached_details_match(doc))
+            self.assertTrue(cached_details_match(doc, "cautious", "auto"))
+            self.assertFalse(cached_details_match(doc, "cautious", "conservative"))
+            self.assertFalse(cached_details_match(doc, "relaxed", "auto"))
+            rows = {r["kind"]: r for r in json.loads(ParsedReport(doc).scripts[0])["resources"]}
+            self.assertIn("1 个改动段，8 个未改段", rows["资源包结构复核"]["detail"])
+            self.assertIn("12 个 Unity 对象", rows["资源包结构复核"]["detail"])
+            self.assertIn("42", rows["历史拒载记录"]["detail"])
+            self.assertIn("关联段边界变化", rows["整包保留"]["detail"])
+            self.assertEqual(rows["语言表与字符串池"]["layer"], "内置")
+            self.assertIn("自动验证", doc.read_text(encoding="utf-8"))
+            self.assertIn("关联的语言表和字符串池需成对保留", doc.read_text(encoding="utf-8"))
+            with self.assertRaisesRegex(ValueError, "不一致"):
+                pack_overview(report, {**plan, "pack_policy": "conservative"})
+
     def test_carousel_includes_new_slots_and_unresolved_configuration(self):
         suffix = "UI/Texture/MainBanner/tex_main_banner_999912.png"
         elsewhere = "UI/Texture/FutureEvent/carousel_title.png"
@@ -100,6 +131,7 @@ class CoverageDetailsTest(unittest.TestCase):
             (stage / "retained-active.jsonl").write_text(
                 "\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
             archived = ParsedReport(write_details(stage))
+            self.assertFalse(cached_details_match(stage / FILENAME))
             self.assertIn("旧版补丁（未记录模式）", (stage / FILENAME).read_text(encoding="utf-8"))
             self.assertEqual(archived.links, ["retained-active.jsonl", "report.json"])
             path = write_details(stage, cache / FILENAME)

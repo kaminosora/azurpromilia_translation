@@ -1,5 +1,4 @@
-"""Keep engine-verified original packs out of generated translations and coverage totals."""
-import hashlib
+"""Scope observed pack failures to their installation, official content and cache policy."""
 import json
 from pathlib import Path
 import tempfile
@@ -10,7 +9,7 @@ import zlib
 from coverage_details import resource_rows
 import full_translation as build
 import graphics_textures as images
-import native_install
+from pack_incidents import read_incidents, retained_originals
 import static_ui
 
 
@@ -26,20 +25,26 @@ class RuntimeRetainedTests(unittest.TestCase):
         self.target = self.jp / self.name
         self.target.parent.mkdir(parents=True)
         self.target.write_bytes(b"official")
-        self.checksum = hashlib.sha256(b"official").hexdigest()
-        allowlist = patch.dict(native_install.RUNTIME_VERIFIED_ORIGINALS, {self.name: self.checksum}, clear=True)
-        allowlist.start()
-        self.addCleanup(allowlist.stop)
+        self.log = self.jp.parent / "PersistentDataPath/Log/MJLog_2026_1208_0001_00.log"
+
+    def report_failed_candidate(self):
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        self.log.write_text(f"[00:02:00.100][1][Error]File CRC Error: {self.target.as_posix()},"
+                            f"crc: {zlib.crc32(b'old modification')},fileCRC:{zlib.crc32(b'official')}\n"
+                            "[00:02:00.150][1][Error]Find corrupted asset bundle file and delete : test.r\n",
+                            encoding="utf-8")
+        return read_incidents(self.jp)
 
     def test_missing_or_revised_original_is_not_suppressed(self):
-        self.assertIn(self.name, build.runtime_retained_packs(self.jp))
+        incidents = self.report_failed_candidate()
+        self.assertIn(self.name, retained_originals(self.jp, incidents))
         self.target.write_bytes(b"new-game-revision")
-        self.assertFalse(build.runtime_retained_packs(self.jp))
+        self.assertFalse(retained_originals(self.jp, incidents))
         self.target.unlink()
-        self.assertFalse(build.runtime_retained_packs(self.jp))
+        self.assertFalse(retained_originals(self.jp, incidents))
 
     def test_ui_and_textures_on_same_pack_stay_original_and_appear_in_details(self):
-        retained = build.runtime_retained_packs(self.jp)
+        retained = retained_originals(self.jp, self.report_failed_candidate())
         def single_segment(path):
             data = path.read_bytes()
             crc = zlib.crc32(data)
@@ -69,26 +74,32 @@ class RuntimeRetainedTests(unittest.TestCase):
                                                   retained_packs=retained), [])
         self.assertEqual(selection["counts"], {"skipped": 1})
         rows = resource_rows({"static_ui": static, "texture_selection": selection})
-        self.assertTrue(any(row["key"] == self.name and "CRC" in row["detail"] for row in rows))
-        self.assertTrue(any(row["key"].endswith(suffix) and "CRC" in row["detail"] for row in rows))
+        reason = retained[self.name]
+        self.assertTrue(any(row["key"] == self.name and reason in row["detail"] for row in rows))
+        self.assertTrue(any(row["key"].endswith(suffix) and reason in row["detail"] for row in rows))
         self.assertFalse((self.stage / self.name).exists())
         self.assertEqual(self.target.read_bytes(), b"official")
 
-    def test_cache_key_changes_for_new_retention_rule_and_old_plan_fails_validation(self):
+    def test_cache_is_separate_after_new_incident_or_policy_change(self):
         cache = Path(self.temp.name) / "cache"
         (self.jp.parent / "manifest.json").write_text("{}")
         regions = {"JP": self.jp}
         with patch.object(build, "catalog_hashes", return_value={}):
-            with patch.dict(native_install.RUNTIME_VERIFIED_ORIGINALS, {}, clear=True):
-                old, _ = build.fingerprint(regions)
+            old, _ = build.fingerprint(regions)
             stale = cache / "stages" / old
             stale.mkdir(parents=True)
-            (stale / "plan.json").write_text(json.dumps({"mode": "cautious"}))
-            self.assertNotEqual(old, build.fingerprint(regions)[0])
+            (stale / "plan.json").write_text(json.dumps({"mode": "cautious", "pack_policy": "auto"}))
+            self.assertEqual(build.cached_stage(regions, cache, build_allowed=False), stale)
+            incidents = self.report_failed_candidate()
+            current, _ = build.fingerprint(regions, incidents=incidents)
+            cautious, _ = build.fingerprint(regions, incidents=incidents, pack_policy="conservative")
+            self.assertEqual(len({old, current, cautious}), 3)
             self.assertIsNone(build.cached_stage(regions, cache, build_allowed=False))
-        row = {"path": self.name, "original_sha256": self.checksum, "patched_sha256": "f" * 64}
-        with self.assertRaisesRegex(ValueError, "保留日服原件"):
-            build.validate_files(self.stage, self.jp, [row])
+            current_cache = cache / "stages" / current
+            current_cache.mkdir()
+            (current_cache / "plan.json").write_text(json.dumps({"mode": "cautious", "pack_policy": "auto"}))
+            self.assertEqual(build.cached_stage(regions, cache, build_allowed=False), current_cache)
+            self.assertIsNone(build.cached_stage(regions, cache, build_allowed=False, pack_policy="conservative"))
 
     def test_same_revision_late_ui_download_invalidates_cache_without_tracking_patch_bytes(self):
         (self.jp.parent / "manifest.json").write_text("{}")

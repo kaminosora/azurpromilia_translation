@@ -151,7 +151,7 @@ def locate(data, layer, catalog, locale):
     return {x["kind"]: x for x in found["items"]}
 
 
-def build_fonts(jp, cn, catalogs, stage_files, extra_chars=()):
+def build_fonts(jp, cn, catalogs, stage_files, extra_chars=(), *, retained_packs=None):
     dependencies()
     needed = glyph_set(catalogs)
     needed.update(ord(c) for c in extra_chars if _CJK.fullmatch(c))
@@ -167,6 +167,8 @@ def build_fonts(jp, cn, catalogs, stage_files, extra_chars=()):
                     continue
                 target, donor = targets[name], donors[source_name]
                 rel = Path(target["path"]).relative_to(jp).as_posix()
+                if rel in (retained_packs or {}):
+                    continue
                 marker = (rel, target["offset"])
                 if marker in entries:
                     continue
@@ -198,5 +200,6 @@ def build_fonts(jp, cn, catalogs, stage_files, extra_chars=()):
                 atomic_write(dest, payload)
                 entries[marker] = {"relative_path": rel, "original_sha256": sha(original),
                                    "previous_staged_sha256": sha(existing), "patched_sha256": sha(payload),
-                                   "kind": "font", "stats": {**stats, "font": name, "required": len(needed)}}
+                                   "kind": "font", "segments": [[offset, slot]],
+                                   "stats": {**stats, "font": name, "required": len(needed)}}
     return list(entries.values())

@@ -62,7 +62,7 @@ class DesktopPathsTests(unittest.TestCase):
             paths.resolve_launcher(self.jp, other_exe)
 
     def test_save_load_partial_invalid_and_corrupt_configuration(self):
-        empty = {**dict.fromkeys(paths.FIELDS, ""), "mode": "cautious", "source": "local"}
+        empty = {**dict.fromkeys(paths.FIELDS, ""), "mode": "cautious", "source": "local", "pack_policy": "auto"}
         self.assertEqual(paths.load_settings(), empty)
         saved = paths.save_settings({"cn": str(self.cn.parent), "jp": "", "launcher": ""})
         self.assertEqual(saved, {**empty, "cn": str(self.cn)})
@@ -88,12 +88,36 @@ class DesktopPathsTests(unittest.TestCase):
         self.assertEqual(paths.load_settings()["mode"], "relaxed")
 
     def test_actions_use_selected_mode_only_when_they_need_it(self):
-        settings = {"cn": str(self.cn), "jp": str(self.jp), "launcher": str(self.launcher), "mode": "relaxed"}
+        settings = {"cn": str(self.cn), "jp": str(self.jp), "launcher": str(self.launcher), "mode": "relaxed",
+                    "pack_policy": "conservative"}
         for action in ("apply", "finish-update", "plan", "play", "details"):
             cmd = desktop_backend.command(action, settings)
             self.assertEqual(cmd[cmd.index("--mode") + 1], "relaxed")
+            self.assertEqual(cmd[cmd.index("--pack-policy") + 1], "conservative")
         for action in ("guarded-start", "check-online", "status", "prepare-update", "recover-update", "restore"):
-            self.assertNotIn("--mode", desktop_backend.command(action, settings))
+            cmd = desktop_backend.command(action, settings)
+            self.assertNotIn("--mode", cmd)
+            self.assertNotIn("--pack-policy", cmd)
+
+    def test_policy_is_independent_and_conservative_report_has_its_own_path(self):
+        self.assertEqual(paths.load_settings()["pack_policy"], "auto")
+        paths.save_pack_policy("conservative")
+        self.assertEqual(paths.save_mode("relaxed")["pack_policy"], "conservative")
+        self.assertEqual(paths.save_settings({"jp": str(self.jp)})["pack_policy"], "conservative")
+        self.assertEqual(paths.save_pack_policy("auto")["mode"], "relaxed")
+        with self.assertRaises(ValueError):
+            paths.save_pack_policy("ignore-checks")
+        folder = paths.PROJECT / "local-data"
+        folder.mkdir()
+        automatic = paths.mode_report_path(folder, "relaxed", "auto")
+        self.assertEqual(automatic, paths.mode_report_path(folder, "relaxed"))
+        automatic.touch()
+        conservative = {"mode": "relaxed", "pack_policy": "conservative"}
+        with self.assertRaises(ValueError):
+            paths.validate_settings(conservative, "details")
+        paths.mode_report_path(folder, "relaxed", "conservative").write_bytes(
+            b'<meta name="azp-pack-report" content="1/relaxed/conservative">')
+        self.assertEqual(paths.validate_settings(conservative, "details"), dict.fromkeys(paths.FIELDS, ""))
 
     def test_import_export_and_download_only_require_their_own_paths(self):
         index = self.root / "unpacked" / "cn-resources.json"
@@ -150,7 +174,10 @@ class DesktopPathsTests(unittest.TestCase):
             paths.validate_settings({}, "details")
         report = paths.mode_report_path(paths.PROJECT / "local-data", "cautious")
         report.parent.mkdir(parents=True)
-        report.touch()
+        report.write_bytes(b"old-format report")
+        with self.assertRaises(ValueError):
+            paths.validate_settings({}, "details")
+        report.write_bytes(b'<meta name="azp-pack-report" content="1/cautious/auto">')
         self.assertEqual(paths.validate_settings({}, "details"), dict.fromkeys(paths.FIELDS, ""))
         with self.assertRaises(ValueError):
             paths.validate_settings({"mode": "relaxed"}, "details")

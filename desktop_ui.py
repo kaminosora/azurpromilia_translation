@@ -12,7 +12,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, ttk
 
-from paths_config import MODE_NAMES, SOURCE_NAMES, action_paths
+from paths_config import MODE_NAMES, PACK_POLICY_NAMES, SOURCE_NAMES, action_paths
 from translate import PROJECT
 
 
@@ -42,6 +42,10 @@ PATHS = (("cn", "国服游戏目录"), ("jp", "日服游戏目录"), ("launcher"
 MODE_HINTS = {
     "cautious": "数字或格式未对齐时保留日文。商城价格、到账数量和地区专属内容使用日服原文。",
     "relaxed": "采用国服数值和文字格式，部分参数或富文本可能显示异常。商城价格、到账数量和地区专属内容仍使用日服原文。",
+}
+PACK_POLICY_HINTS = {
+    "auto": "通过结构验证的新版资源可重新汉化，已知失败的内容仍会跳过。",
+    "conservative": "日志确认发生校验失败、官方原件仍相同的包使用日服原件。",
 }
 
 
@@ -77,6 +81,7 @@ class TranslationWindow:
         self.settings = {key: "" for key, _ in PATHS}
         self.mode = tk.StringVar(master=root, value="cautious")
         self.mode_hint = tk.StringVar(master=root, value=MODE_HINTS["cautious"])
+        self.pack_policy = tk.StringVar(master=root, value="auto")
         self.source = tk.StringVar(master=root, value="local")
         self.pack_info = tk.StringVar(master=root)
         self.pack_stats = tk.StringVar(master=root)
@@ -90,7 +95,7 @@ class TranslationWindow:
         width = min(self.u(740), root.winfo_screenwidth() - self.u(24))
         height = min(self.u(482), root.winfo_screenheight() - self.u(68))
         root.geometry(f"{width}x{height}")
-        root.minsize(min(width, self.u(655)), min(height, self.u(434)))
+        root.minsize(min(width, self.u(655)), min(height, self.u(468)))
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.make_styles()
         self.icon = tk.PhotoImage(master=root, width=32, height=32)
@@ -102,11 +107,11 @@ class TranslationWindow:
         root.iconphoto(True, self.icon)
         self.make_header()
         self.make_nav()
+        self.make_footer()
         self.content = tk.Frame(root, bg=BG)
         self.content.pack(fill="both", expand=True)
         self.content.rowconfigure(0, weight=1)
         self.content.columnconfigure(0, weight=1)
-        self.make_footer()
         for key, build in (("home", self.make_home), ("packs", self.make_packs), ("tools", self.make_tools),
                            ("paths", self.make_paths), ("log", self.make_log)):
             page = tk.Frame(self.content, bg=BG, padx=self.u(24), pady=self.u(14))
@@ -118,10 +123,11 @@ class TranslationWindow:
             saved = backend.load_settings()
             self.settings.update({key: saved.get(key, "") for key, _ in PATHS})
             self.mode.set(saved.get("mode", "cautious"))
+            self.pack_policy.set(saved.get("pack_policy", "auto"))
             self.source.set(saved.get("source", "local"))
         except (OSError, ValueError) as exc:
             self.append(f"无法读取已保存的设置：{exc}\n")
-        self.mode_hint.set(MODE_HINTS[self.mode.get()])
+        self.update_mode_hint()
         self.update_play_hint()
         self.fill_paths(self.settings)
         self.detect(initial=True)
@@ -213,6 +219,12 @@ class TranslationWindow:
         for mode, title in MODE_NAMES.items():
             control = ttk.Radiobutton(options, text=title, variable=self.mode, value=mode,
                                       style="Mode.TRadiobutton", command=self.select_mode, cursor="hand2")
+            control.pack(side="left")
+            self.controls.append(control)
+        label(options, "资源包", size=10, color=MUTED).pack(side="left", padx=(self.u(12), self.u(5)))
+        for policy, title in PACK_POLICY_NAMES.items():
+            control = ttk.Radiobutton(options, text=title, variable=self.pack_policy, value=policy,
+                                      style="Mode.TRadiobutton", command=self.select_pack_policy, cursor="hand2")
             control.pack(side="left")
             self.controls.append(control)
         hint = label(page, "", textvariable=self.mode_hint, color=MUTED, size=9, justify="left")
@@ -428,7 +440,22 @@ class TranslationWindow:
             self.append(f"模式保存失败：{exc}\n")
         else:
             self.status(f"已选择{MODE_NAMES[mode]}模式，下次生成报告或替换资源时生效。")
-        self.mode_hint.set(MODE_HINTS[self.mode.get()])
+        self.update_mode_hint()
+
+    def update_mode_hint(self):
+        self.mode_hint.set(MODE_HINTS[self.mode.get()] + " " + PACK_POLICY_HINTS[self.pack_policy.get()])
+
+    def select_pack_policy(self):
+        policy = self.pack_policy.get()
+        try:
+            self.backend.save_pack_policy(policy)
+        except (OSError, ValueError) as exc:
+            self.pack_policy.set(self.backend.load_settings().get("pack_policy", "auto"))
+            self.status(str(exc), ERROR)
+            self.append(f"资源包策略保存失败：{exc}\n")
+        else:
+            self.status(f"已选择「{PACK_POLICY_NAMES[policy]}」，下次生成报告或替换资源时生效。")
+        self.update_mode_hint()
 
     def refresh_pack_info(self):
         try:
@@ -500,7 +527,8 @@ class TranslationWindow:
             self.show("paths")
             self.status("请先保存已修改的路径。", ERROR)
             return
-        settings = {**self.settings, "mode": self.mode.get(), "source": self.source.get()}
+        settings = {**self.settings, "mode": self.mode.get(), "source": self.source.get(),
+                    "pack_policy": self.pack_policy.get()}
         if cli_action == "export-pack":
             if not settings["cn"]:
                 self.show("paths")

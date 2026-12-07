@@ -140,6 +140,8 @@ def show_status(jp, state):
     if phase in ("installed", "applying", "restoring"):
         from coverage_report import mode_label
         print("安装记录的文本模式：" + mode_label(status.get("mode")))
+        from paths_config import PACK_POLICY_NAMES
+        print("安装记录的资源包处理：" + PACK_POLICY_NAMES.get(status.get("pack_policy"), "早期版本未记录"))
     print("版本清单：" + ("符合操作记录" if status["same_version"] else "已变化或不完整，定点还原需核验当前清单"))
     labels = {"patched": "汉化", "original": "原版", "previous_patch": "上一份汉化", "missing": "缺失",
               "unknown": "不同版本或其他修改"}

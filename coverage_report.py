@@ -7,6 +7,62 @@ def mode_label(mode):
     return {"cautious": "谨慎模式", "relaxed": "宽松模式"}[mode]
 
 
+def pack_overview(report, plan):
+    validation = report.get("pack_validation")
+    if validation is None and "pack_policy" not in plan:
+        return "旧版构建未记录资源包策略和逐包核验结果。"
+    from pack_policy import POLICIES
+    policy = plan.get("pack_policy")
+    if not validation or policy not in POLICIES or validation.get("policy") != policy:
+        raise ValueError("构建记录与计划的资源包策略不一致，请重新生成。")
+    verified = sum(row["valid"] for row in validation["audits"].values())
+    return (f"资源包策略为「{POLICIES[policy]}」。{verified} 个改动的 default_package 包通过结构复核，"
+            f"{len(validation['retained'])} 个包按本次策略或核验结果保留原版。"
+            f"本机有 {len(validation['incidents'])} 条已归属所选日服的历史拒载记录。")
+
+
+def pack_rows(report):
+    """Describe current structural checks separately from historical runtime evidence."""
+    validation = report.get("pack_validation", {})
+    rows = []
+    def add(kind, path, detail):
+        layer = "内置" if path.startswith("StreamingAssets/") else "热更"
+        rows.append({"kind": kind, "key": path, "layer": layer, "detail": detail})
+
+    for path, reason in sorted(validation.get("retained", {}).items()):
+        add("整包保留", path, reason)
+    for path, audit in sorted(validation.get("audits", {}).items()):
+        changes = audit["changed_segments"]
+        objects = sum(s.get("objects", 0) for s in changes)
+        changed = sum(s.get("changed_objects", 0) for s in changes)
+        result = "候选通过结构复核" if audit["valid"] else "候选未通过结构复核"
+        lines = [f"{result}。{len(changes)} 个改动段，{audit['unchanged_segments']} 个未改段。"
+                 f"已解析的改动段中有 {objects:,} 个 Unity 对象，其中 {changed:,} 个对象的内容改变。",
+                 f"官方清单　{audit['catalog']}　SHA-256 {audit['catalog_sha256']}",
+                 f"日服原件 SHA-256　{audit['original_sha256']}",
+                 f"汉化候选 SHA-256　{audit['patched_sha256']}"]
+        if "shared_catalog" in audit:
+            lines.append(f"共用此物理文件的另一层清单　{audit['shared_catalog']}　SHA-256 {audit['shared_catalog_sha256']}")
+        lines.extend(audit["errors"])
+        add("资源包结构复核", path, "\n".join(lines))
+    for event in validation.get("incidents", []):
+        path = event["path"]
+        lines = [f"本机游戏日志曾记录 CRC 不符并删除这个路径的文件。"
+                 f"当时日服期望 CRC32 为 {event['original_crc32']}，被拒文件 CRC32 为 {event['rejected_crc32']}。"]
+        if "rejected_sha256" in event:
+            lines.append(f"当时安装收据对应的被拒文件 SHA-256　{event['rejected_sha256']}")
+        if "original_sha256" in event:
+            lines.append(f"当时安装收据对应的原件 SHA-256　{event['original_sha256']}")
+        if "rejected_sha256" not in event:
+            lines.append("这次历史事件的内容身份只追溯到 CRC32。")
+        add("历史拒载记录", path, "\n".join(lines))
+    for layer, label in (("active", "热更"), ("builtin", "内置")):
+        for path, reason in report.get(layer, {}).get("retained_dependencies", {}).items():
+            rows.append({"kind": "语言表与字符串池", "key": path, "layer": label,
+                         "detail": f"此路径触发同层语言表与字符串池成对保留。{reason}"})
+    return rows
+
+
 def picture_coverage(pictures):
     counts = pictures.get("by_layer_counts", {})
     if "active" not in counts or "builtin" not in counts:
@@ -53,6 +109,7 @@ def summary(report, plan):
     table = layer["by_table"]
     lines = ["# 本版本汉化范围", "", f"{mode_label(plan.get('mode'))}。日服热更 {v['JP']}，国服热更 {v['CN']}。"
              f"共生成 {len(plan['entries'])} 个日服资源文件。", "",
+             pack_overview(report, plan), "",
              f"主表共有 {layer['tables']} 张语言表、{layer['rows']:,} 行。"
              f"其中 {changed:,} 行实际写入中文，{counts.get('identical', 0):,} 行原文相同，"
              f"{counts.get('empty_jp', 0):,} 行是日服空槽。", ""]
@@ -74,8 +131,11 @@ def summary(report, plan):
     for key, label in (("protected_shop","商城价格或购买权益差异"),("jp_not_implemented","日服标注未实装"),("regional_price","地区金额"),
                        ("regional_service","渠道或发行差异"),("number_mismatch","未能确认数字等值"),
                        ("format_mismatch","未能确认格式或参数兼容"),("jp_only","仅日服有此键"),
-                       ("empty_cn","国服缺译")):
+                       ("empty_cn","国服缺译"), ("pack_retained","关联的语言表和字符串池需成对保留")):
         lines.append(f"| {label} | {counts.get(key, 0):,} |")
+    for item in pack_rows(report):
+        if item["kind"] in ("整包保留", "语言表与字符串池"):
+            lines.extend(["", f"- {item['layer']}层{item['kind']}　`{item['key']}`　{item['detail']}"])
     lines += ["", "[打开可筛选的未对齐明细](未对齐明细.html)，或下载含非空保留行和 64 位行号的 [逐行清单](retained-active.jsonl)。", "",
               "## 界面、图片与字体", ""]
     for part in report["static_ui"]:

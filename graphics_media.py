@@ -203,7 +203,7 @@ def _fit_movie(src, dest, source, original_size):
         return check[0]
 
 
-def build_story_videos(jp, cn, catalogs, stage_files, *, original_path=None, report=None):
+def build_story_videos(jp, cn, catalogs, stage_files, *, original_path=None, report=None, retained_packs=None):
     """Use catalogs/<builtin|active>/<JP|CN>; stage only explicitly localized video-only cinematics."""
     jp, cn, catalogs, stage = (Path(p).resolve() for p in (jp, cn, catalogs, stage_files))
     if any(stage.is_relative_to(d.parent) for d in (jp, cn)):
@@ -228,6 +228,9 @@ def build_story_videos(jp, cn, catalogs, stage_files, *, original_path=None, rep
 
     for layer in ("builtin", "active"):
         for name, target in sorted(discovered["JP", layer].items()):
+            if target["relative"] in (retained_packs or {}):
+                skipped[name] = retained_packs[target["relative"]]
+                continue
             donor = discovered["CN", layer].get(name)
             if not donor:
                 continue

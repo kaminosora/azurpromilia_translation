@@ -11,6 +11,7 @@ SETTINGS_FILE = PROJECT / "local-state" / "desktop-paths.json"
 LAUNCHER = "AZUPRO_JP_Gamelauncher"
 FIELDS = ("jp", "cn", "launcher")
 MODE_NAMES = {"cautious": "谨慎", "relaxed": "宽松"}
+PACK_POLICY_NAMES = {"auto": "自动验证", "conservative": "故障时保留原版"}
 SOURCE_NAMES = {"local": "本地国服", "pack": "已导入资源包"}
 LABELS = {"jp": "日服游戏", "cn": "国服游戏", "launcher": "日服启动器"}
 NEEDS_BOTH = {"plan", "apply", "finish-update", "inventory", "details", "play"}
@@ -21,8 +22,10 @@ def _values(settings):
     return {key: settings.get(key, "").strip() if isinstance(settings.get(key), str) else "" for key in FIELDS}
 
 
-def mode_report_path(cache, mode):
-    return cache / f"{MODE_NAMES[mode]}模式明细.html"
+def mode_report_path(cache, mode, pack_policy="auto"):
+    label = PACK_POLICY_NAMES[pack_policy]
+    suffix = f"·{label}" if pack_policy != "auto" else ""
+    return cache / f"{MODE_NAMES[mode]}模式{suffix}明细.html"
 
 
 def load_settings():
@@ -33,8 +36,10 @@ def load_settings():
     if not isinstance(settings, dict) or settings.get("schema") != 1:
         settings = {}
     mode = settings.get("mode", "cautious")
+    policy = settings.get("pack_policy", "auto")
     source = settings.get("source", "local")
     return {**_values(settings), "mode": mode if isinstance(mode, str) and mode in MODE_NAMES else "cautious",
+            "pack_policy": policy if isinstance(policy, str) and policy in PACK_POLICY_NAMES else "auto",
             "source": source if isinstance(source, str) and source in SOURCE_NAMES else "local"}
 
 
@@ -169,6 +174,12 @@ def save_mode(mode):
     return _save({"mode": mode})
 
 
+def save_pack_policy(policy):
+    if policy not in PACK_POLICY_NAMES:
+        raise ValueError("请选择资源包处理策略")
+    return _save({"pack_policy": policy})
+
+
 def save_source(source):
     if source not in SOURCE_NAMES:
         raise ValueError("请选择本地国服或已导入资源包")
@@ -207,8 +218,11 @@ def validate_settings(settings, action):
     if source not in SOURCE_NAMES:
         raise ValueError("未知国服资源来源")
     keys = action_paths(action, source)
-    if action == "details" and mode_report_path(PROJECT / "local-data", settings.get("mode", "cautious")).is_file():
-        return result
+    if action == "details":
+        from coverage_details import cached_details_match
+        mode, policy = settings.get("mode", "cautious"), settings.get("pack_policy", "auto")
+        if cached_details_match(mode_report_path(PROJECT / "local-data", mode, policy), mode, policy):
+            return result
     values = _values(settings)
     for key in keys:
         if key == "launcher":

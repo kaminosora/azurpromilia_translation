@@ -53,7 +53,7 @@ class LanguageMatchingTests(unittest.TestCase):
         self.assertEqual(classify_row("skill_level", "100星虹", "60星虹"), "number_mismatch")
 
 
-def write_fixture(directory, locale, rows):
+def write_fixture(directory, locale, rows, *, shared_buff=False):
     """Write one ordinary language table and a native pool with room for additions."""
     directory.mkdir()
     def string(value):
@@ -64,7 +64,17 @@ def write_fixture(directory, locale, rows):
     index = struct.pack("<2I", 0, 1) + string(locale) + struct.pack("<I", 1) + string(name)
     table = b"LRGB1001" + struct.pack(">6I", 2, len(rows) + 3, 0, 0, 0, 0) + struct.pack("<3I", 0, 12, 0)
     table += b"".join(struct.pack("<qI", row_id, i) for i, (row_id, _) in enumerate(rows))
-    (directory / "table.bin").write_bytes(index + struct.pack("<2I", PHYSICAL_BASE + len(index) + 4, len(table)) + table)
+    shared = b""
+    if shared_buff:
+        types = b"\x16\x03int\x16\x06string"
+        names = b"\x16\x02id\x16\x08buffName"
+        body = b"LRGB1001" + struct.pack(">6I", 2, 4, 0, 0, len(types), len(names))
+        body += bytes(4) + types + names + struct.pack("<5I", 8, 4, 10, 10, 0)
+        shared = struct.pack("<I", len(body)) + body
+        prefix = struct.pack("<I", 1) + string("buff_displaycontent")
+        shared_offset = len(prefix) + 4 + len(index[4:]) + 8 + len(table)
+        index = prefix + struct.pack("<I", PHYSICAL_BASE + shared_offset) + index[4:]
+    (directory / "table.bin").write_bytes(index + struct.pack("<2I", PHYSICAL_BASE + len(index) + 4, len(table)) + table + shared)
 
     capacity, section = 3, 2048
     buckets = 24 + capacity * 4
@@ -85,6 +95,32 @@ def write_fixture(directory, locale, rows):
 
 
 class BuildModeTests(unittest.TestCase):
+    def test_retained_table_and_pool_keep_every_byte_and_report_suppressed_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jp, cn = root / "jp", root / "cn"
+            write_fixture(jp, "jp", [(1, "報酬"), (2, "4秒"), (3, "日服のみ")], shared_buff=True)
+            write_fixture(cn, "chs", [(1, "奖励"), (2, "5秒")], shared_buff=True)
+            normal = build(jp, cn, root / "normal", mode="relaxed")
+            self.assertEqual(normal["shared_fields_changed"], {"buff_displaycontent": 1})
+            self.assertEqual(normal["counts"]["translated"], 2)
+            for mode, eligible in (("cautious", 1), ("relaxed", 2)):
+                with self.subTest(mode=mode):
+                    output, reasons, extras = root / mode, root / (mode + "-kept"), root / (mode + "-extra")
+                    report = build(jp, cn, output, reasons, mode=mode, relaxed_path=extras, keep_original=True)
+                    for name in ("table.bin", "pool.bin"):
+                        self.assertEqual((output / name).read_bytes(), (jp / name).read_bytes())
+                    self.assertEqual(report["counts"]["pack_retained"], eligible)
+                    self.assertEqual(report["counts"].get("translated", 0), 0)
+                    self.assertEqual(report["counts"]["jp_only"], 1)
+                    self.assertEqual(report["shared_fields_changed"], {})
+                    self.assertEqual(report["new_strings"], 0)
+                    self.assertEqual(sum(report["relaxed_counts"].values()), 0)
+                    self.assertEqual(extras.read_bytes(), b"")
+                    rows = {r["id"]: r["reason"] for r in map(json.loads, reasons.read_text(encoding="utf-8").splitlines())}
+                    self.assertEqual(rows, {"1": "pack_retained", "2": "pack_retained" if mode == "relaxed" else "number_mismatch",
+                                            "3": "jp_only"})
+
     def test_modes_keep_protected_rows_and_record_only_actual_relaxations(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
